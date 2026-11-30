@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { User, signOut } from 'firebase/auth';
 import { collection, doc, onSnapshot, query, serverTimestamp, setDoc, where } from 'firebase/firestore';
 import {
+  BarChart3,
   Briefcase,
   ChevronLeft,
   ChevronRight,
@@ -16,7 +17,6 @@ import {
   UserX,
   X,
 } from 'lucide-react';
-import { resetDummyData } from '../data/seedData';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import {
   AdminMenuTab,
@@ -30,6 +30,7 @@ import {
 import { mapVoterDoc, syncMissingVoterLookups } from '../utils/voterLookup';
 import { AnimatedNumber } from './AnimatedNumber';
 import { DriveImage } from './DriveImage';
+import { ErrorBoundary } from './ErrorBoundary';
 import { AdminAttendanceSection } from './admin/AdminAttendanceSection';
 import { AdminCandidatesSection } from './admin/AdminCandidatesSection';
 import { AdminPanitiaSection } from './admin/AdminPanitiaSection';
@@ -45,6 +46,7 @@ interface AdminDashboardProps {
   candidates: Candidate[];
   onBackToBooth: () => void;
   onOpenAttendanceDesk: () => void;
+  onOpenResults: () => void;
 }
 
 const MENU_ITEMS: Array<{
@@ -76,6 +78,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   candidates,
   onBackToBooth,
   onOpenAttendanceDesk,
+  onOpenResults,
 }) => {
   const [activeTab, setActiveTab] = useState<AdminMenuTab>('beranda');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -86,7 +89,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
   const [togglingElection, setTogglingElection] = useState(false);
   const [now, setNow] = useState(() => new Date());
-  const autoSeededRef = useRef(false);
   const lastLookupSyncSigRef = useRef('');
 
   const visibleMenuItems = useMemo(() => {
@@ -110,7 +112,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const unsubVoters = onSnapshot(
       votersQuery,
       (snap) => {
-        const list: Voter[] = snap.docs.map((d) => mapVoterDoc(d.id, d.data()));
+        const list: Voter[] = [];
+        snap.docs.forEach((d) => {
+          try {
+            const data = d.data({ serverTimestamps: 'estimate' });
+            list.push(mapVoterDoc(d.id, data));
+          } catch (docErr) {
+            console.warn(`Melewati dokumen pemilih ${d.id} yang tidak valid:`, docErr);
+          }
+        });
         setVoters(list);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'voters')
@@ -123,13 +133,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const unsubVotes = onSnapshot(
       votesQuery,
       (snap) => {
-        const list: VoteBallot[] = snap.docs.map((d) => ({
-          id: d.id,
-          osisCandidateId: d.data().osisCandidateId,
-          pramukaCandidateId: d.data().pramukaCandidateId,
-          pmrCandidateId: d.data().pmrCandidateId,
-          createdAt: d.data().createdAt,
-        }));
+        const list: VoteBallot[] = [];
+        snap.docs.forEach((d) => {
+          try {
+            const data = d.data({ serverTimestamps: 'estimate' });
+            list.push({
+              id: d.id,
+              osisCandidateId: String(data.osisCandidateId || ''),
+              pramukaCandidateId: String(data.pramukaCandidateId || ''),
+              pmrCandidateId: String(data.pmrCandidateId || ''),
+              createdAt: data.createdAt,
+            });
+          } catch (docErr) {
+            console.warn(`Melewati dokumen suara ${d.id} yang tidak valid:`, docErr);
+          }
+        });
         setVotes(list);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'votes')
@@ -142,16 +160,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const unsubAttendance = onSnapshot(
       attendanceQuery,
       (snap) => {
-        const list: AttendanceRecord[] = snap.docs.map((d) => ({
-          id: d.id,
-          voterNumber: d.data().voterNumber,
-          name: d.data().name,
-          classOrRole: d.data().classOrRole,
-          category: d.data().category,
-          checkedInAt: d.data().checkedInAt,
-          checkedInBy: d.data().checkedInBy,
-          method: d.data().method,
-        }));
+        const list: AttendanceRecord[] = [];
+        snap.docs.forEach((d) => {
+          try {
+            const data = d.data({ serverTimestamps: 'estimate' });
+            list.push({
+              id: d.id,
+              voterNumber: String(data.voterNumber || d.id),
+              name: String(data.name || ''),
+              classOrRole: String(data.classOrRole || ''),
+              category: data.category,
+              checkedInAt: data.checkedInAt,
+              checkedInBy: String(data.checkedInBy || ''),
+              method: data.method === 'qr' ? 'qr' : 'manual',
+            });
+          } catch (docErr) {
+            console.warn(`Melewati dokumen daftar hadir ${d.id} yang tidak valid:`, docErr);
+          }
+        });
         setAttendance(list);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'attendance')
@@ -177,20 +203,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       console.warn('Sinkronisasi indeks voterLookup tertunda:', err);
     });
   }, [voters]);
-
-  // Inisialisasi otomatis data uji coba jika database masih benar-benar kosong
-  useEffect(() => {
-    if (autoSeededRef.current) return;
-    if (candidates.length === 0 && voters.length === 0) {
-      const timer = window.setTimeout(() => {
-        if (!autoSeededRef.current) {
-          autoSeededRef.current = true;
-          void resetDummyData(false);
-        }
-      }, 1200);
-      return () => window.clearTimeout(timer);
-    }
-  }, [candidates.length, voters.length]);
 
   const stats = useMemo(() => {
     const total = voters.length;
@@ -252,7 +264,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {/* Logo Sekolah & Tombol Lipat Sidebar */}
         <div className="p-4 border-b border-slate-800 flex items-center justify-between gap-2 min-h-[72px]">
           <div className="flex items-center gap-3 min-w-0">
-            {settings.schoolLogoUrl.trim() !== '' && (
+            {(settings?.schoolLogoUrl || '').trim() !== '' && (
               <DriveImage
                 url={settings.schoolLogoUrl}
                 alt={`Logo ${settings.schoolName}`}
@@ -341,6 +353,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </div>
           )}
+
+          <button
+            type="button"
+            onClick={() => {
+              if (isMobile) setMobileMenuOpen(false);
+              onOpenResults();
+            }}
+            title="Buka Halaman Hasil Pemilihan (/hasil)"
+            className={`w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-amber-600/15 hover:bg-amber-600/25 border border-amber-500/30 text-amber-300 text-xs font-bold transition-colors cursor-pointer ${
+              collapsed ? 'justify-center px-2' : ''
+            }`}
+          >
+            <BarChart3 className="w-4 h-4 shrink-0" />
+            {!collapsed && <span>Hasil Pemilihan</span>}
+          </button>
 
           <button
             type="button"
@@ -481,7 +508,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </section>
 
           {/* Bar Pengumuman */}
-          {settings.announcement.trim() !== '' && (
+          {(settings?.announcement || '').trim() !== '' && (
             <div className="rounded-xl bg-rose-100 border border-rose-200 px-4 py-3 flex items-center gap-3 text-rose-700 text-sm font-bold shadow-sm print:hidden">
               <span className="text-lg shrink-0" aria-hidden="true">
                 📢
@@ -567,71 +594,95 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </section>
           )}
 
-          {/* Konten Sesuai Menu Aktif */}
+          {/* Konten Sesuai Menu Aktif (masing-masing dibungkus ErrorBoundary terpisah) */}
           {activeTab === 'beranda' && (
-            <AdminQuickCountSection
-              candidates={candidates}
-              voters={voters}
-              votes={votes}
-              showFullBreakdown={true}
-            />
+            <ErrorBoundary key="beranda" inline sectionName="Quick Count">
+              <AdminQuickCountSection
+                candidates={candidates}
+                voters={voters}
+                votes={votes}
+                showFullBreakdown={true}
+              />
+            </ErrorBoundary>
           )}
 
           {activeTab === 'quick-count' && (
-            <AdminQuickCountSection
-              candidates={candidates}
-              voters={voters}
-              votes={votes}
-              showFullBreakdown={true}
-            />
+            <ErrorBoundary key="quick-count" inline sectionName="Quick Count">
+              <AdminQuickCountSection
+                candidates={candidates}
+                voters={voters}
+                votes={votes}
+                showFullBreakdown={true}
+              />
+            </ErrorBoundary>
           )}
 
           {activeTab === 'daftar-hadir' && (
-            <AdminAttendanceSection
-              voters={voters}
-              attendance={attendance}
-              schoolName={settings.schoolName}
-              currentUserId={user.uid}
-              isSuperAdmin={panitiaProfile.role === 'admin'}
-            />
+            <ErrorBoundary key="daftar-hadir" inline sectionName="Daftar Hadir">
+              <AdminAttendanceSection
+                voters={voters}
+                attendance={attendance}
+                schoolName={settings.schoolName}
+                currentUserId={user.uid}
+                isSuperAdmin={panitiaProfile.role === 'admin'}
+              />
+            </ErrorBoundary>
           )}
 
           {activeTab === 'belum-memilih' && (
-            <AdminVotersSection voters={voters} onlyNotVoted={true} settings={settings} />
+            <ErrorBoundary key="belum-memilih" inline sectionName="Belum Memilih">
+              <AdminVotersSection voters={voters} onlyNotVoted={true} settings={settings} />
+            </ErrorBoundary>
           )}
 
           {activeTab === 'paslon' && (
-            <AdminCandidatesSection candidates={candidates} />
+            <ErrorBoundary key="paslon" inline sectionName="Paslon">
+              <AdminCandidatesSection candidates={candidates} />
+            </ErrorBoundary>
           )}
 
           {activeTab === 'pemilih' && (
-            <AdminVotersSection
-              voters={voters}
-              onlyNotVoted={false}
-              attendance={attendance}
-              settings={settings}
-              isSuperAdmin={panitiaProfile.role === 'admin'}
-              currentUser={user}
-              panitiaProfile={panitiaProfile}
-            />
+            <ErrorBoundary key="pemilih" inline sectionName="Data Pemilih">
+              <AdminVotersSection
+                voters={voters}
+                onlyNotVoted={false}
+                attendance={attendance}
+                settings={settings}
+                isSuperAdmin={panitiaProfile.role === 'admin'}
+                currentUser={user}
+                panitiaProfile={panitiaProfile}
+              />
+            </ErrorBoundary>
           )}
 
           {activeTab === 'qr-undangan' && (
-            <AdminQrInvitationSection
-              voters={voters}
-              schoolName={settings.schoolName}
-            />
+            <ErrorBoundary key="qr-undangan" inline sectionName="QR Undangan">
+              <AdminQrInvitationSection
+                voters={voters}
+                schoolName={settings.schoolName}
+              />
+            </ErrorBoundary>
           )}
 
           {activeTab === 'kelola-panitia' && panitiaProfile.role === 'admin' && (
-            <AdminPanitiaSection currentUserId={user.uid} />
+            <ErrorBoundary key="kelola-panitia" inline sectionName="Kelola Akun Panitia">
+              <AdminPanitiaSection currentUserId={user.uid} />
+            </ErrorBoundary>
           )}
 
           {activeTab === 'pengaturan' && (
-            <AdminSettingsSection
-              settings={settings}
-              isSuperAdmin={panitiaProfile.role === 'admin'}
-            />
+            <ErrorBoundary key="pengaturan" inline sectionName="Pengaturan">
+              <AdminSettingsSection
+                settings={settings}
+                isSuperAdmin={panitiaProfile.role === 'admin'}
+                candidates={candidates}
+                voters={voters}
+                votes={votes}
+                attendance={attendance}
+                currentUser={user}
+                panitiaProfile={panitiaProfile}
+              />
+            </ErrorBoundary>
           )}
         </main>
       </div>

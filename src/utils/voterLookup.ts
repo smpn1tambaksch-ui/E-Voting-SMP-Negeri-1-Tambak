@@ -226,12 +226,13 @@ export async function resolveVoterByInput(rawInput: string): Promise<{
   for (const key of candidateKeys) {
     const lookupSnap = await getDoc(doc(db, 'voterLookup', key));
     if (lookupSnap.exists()) {
-      const targetVoterId = String(lookupSnap.data().voterId || '');
+      const lookupData = lookupSnap.data({ serverTimestamps: 'estimate' });
+      const targetVoterId = String(lookupData?.voterId || '');
       if (targetVoterId) {
         const voterSnap = await getDoc(doc(db, 'voters', targetVoterId));
         if (voterSnap.exists()) {
           return {
-            voter: mapVoterDoc(voterSnap.id, voterSnap.data()),
+            voter: mapVoterDoc(voterSnap.id, voterSnap.data({ serverTimestamps: 'estimate' })),
             normalizedKey,
           };
         }
@@ -244,7 +245,7 @@ export async function resolveVoterByInput(rawInput: string): Promise<{
     const directSnap = await getDoc(doc(db, 'voters', key));
     if (directSnap.exists()) {
       return {
-        voter: mapVoterDoc(directSnap.id, directSnap.data()),
+        voter: mapVoterDoc(directSnap.id, directSnap.data({ serverTimestamps: 'estimate' })),
         normalizedKey,
       };
     }

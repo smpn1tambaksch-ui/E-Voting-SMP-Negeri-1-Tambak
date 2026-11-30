@@ -203,7 +203,7 @@ service cloud.firestore {
           'attendanceDeletedCount', 'electionOpenAtDelete',
           'backupDownloaded', 'createdAt'
         ]) &&
-        data.action in ['bulk_delete_voters', 'delete_voter'] &&
+        data.action in ['bulk_delete_voters', 'delete_voter', 'reset_votes'] &&
         data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
         data.adminName is string && data.adminName.size() >= 1 && data.adminName.size() <= 120 &&
         data.adminEmail is string && data.adminEmail.size() >= 3 && data.adminEmail.size() <= 160 &&
@@ -327,9 +327,9 @@ service cloud.firestore {
     }
 
     match /voterLookup/{lookupKey} {
-      // Bilik suara (publik) hanya boleh get 1 dokumen lookup berdasarkan ID; dilarang list
+      // Bilik suara (publik) hanya boleh get 1 dokumen lookup berdasarkan ID; list hanya untuk admin/panitia aktif
       allow get: if isValidId(lookupKey);
-      allow list: if isAdmin() && resource.data.voterId is string && resource.data.voterId.size() >= 1;
+      allow list: if isAdmin();
       allow create, update: if isAdmin() &&
         isValidId(lookupKey) &&
         isValidVoterLookup(incoming()) &&
@@ -343,7 +343,7 @@ service cloud.firestore {
 
     match /auditLog/{logId} {
       allow get: if isSuperAdmin() && isValidId(logId);
-      allow list: if isSuperAdmin() && resource.data.action in ['bulk_delete_voters', 'delete_voter'];
+      allow list: if isSuperAdmin() && resource.data.action in ['bulk_delete_voters', 'delete_voter', 'reset_votes'];
       allow create: if isSuperAdmin() &&
         isValidId(logId) &&
         isValidAuditLog(incoming()) &&

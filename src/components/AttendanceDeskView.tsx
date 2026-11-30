@@ -120,16 +120,24 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
     const unsubAtt = onSnapshot(
       attQuery,
       (snap) => {
-        const list: AttendanceRecord[] = snap.docs.map((d) => ({
-          id: d.id,
-          voterNumber: d.data().voterNumber,
-          name: d.data().name,
-          classOrRole: d.data().classOrRole,
-          category: d.data().category,
-          checkedInAt: d.data().checkedInAt,
-          checkedInBy: d.data().checkedInBy,
-          method: d.data().method,
-        }));
+        const list: AttendanceRecord[] = [];
+        snap.docs.forEach((d) => {
+          try {
+            const data = d.data({ serverTimestamps: 'estimate' });
+            list.push({
+              id: d.id,
+              voterNumber: String(data.voterNumber || d.id),
+              name: String(data.name || ''),
+              classOrRole: String(data.classOrRole || ''),
+              category: data.category,
+              checkedInAt: data.checkedInAt,
+              checkedInBy: String(data.checkedInBy || ''),
+              method: data.method === 'qr' ? 'qr' : 'manual',
+            });
+          } catch (docErr) {
+            console.warn(`Melewati dokumen daftar hadir ${d.id} yang tidak valid:`, docErr);
+          }
+        });
         setAttendanceList(list);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'attendance')
@@ -144,10 +152,15 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
       (snap) => {
         const nextMap = new Map<string, Voter>();
         snap.docs.forEach((d) => {
-          nextMap.set(d.id, mapVoterDoc(d.id, d.data()));
+          try {
+            const data = d.data({ serverTimestamps: 'estimate' });
+            nextMap.set(d.id, mapVoterDoc(d.id, data));
+          } catch (docErr) {
+            console.warn(`Melewati dokumen pemilih ${d.id} yang tidak valid:`, docErr);
+          }
         });
         setVotersMap(nextMap);
-        setTotalVotersCount(snap.size);
+        setTotalVotersCount(nextMap.size);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'voters')
     );
@@ -229,9 +242,10 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
         const outcome = await runTransaction(db, async (tx): Promise<CheckInOutcome> => {
           const existingAttSnap = await tx.get(attendanceRef);
           if (existingAttSnap.exists()) {
+            const existingAttData = existingAttSnap.data({ serverTimestamps: 'estimate' });
             return {
               kind: 'already-checked-in',
-              checkedInAt: existingAttSnap.data().checkedInAt,
+              checkedInAt: existingAttData?.checkedInAt,
             };
           }
 

@@ -93,7 +93,7 @@ export interface VoteBallot {
 
 export interface AuditLogEntry {
   id: string;
-  action: 'bulk_delete_voters' | 'delete_voter';
+  action: 'bulk_delete_voters' | 'delete_voter' | 'reset_votes';
   adminUid: string;
   adminName: string;
   adminEmail: string;

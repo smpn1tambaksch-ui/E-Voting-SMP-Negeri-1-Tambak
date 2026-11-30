@@ -11,7 +11,6 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
-  BarChart3,
   Camera,
   CameraOff,
   Check,
@@ -34,7 +33,6 @@ import { DriveImage } from './DriveImage';
 interface BoothViewProps {
   settings: ElectionSettings;
   candidates: Candidate[];
-  onNavigateResults: () => void;
 }
 
 type BoothStep = 'standby' | 'confirm' | 'ballot' | 'summary' | 'thanks';
@@ -110,7 +108,6 @@ function parseMissionLines(mission: string): string[] {
 export const BoothView: React.FC<BoothViewProps> = ({
   settings,
   candidates,
-  onNavigateResults,
 }) => {
   const [step, setStep] = useState<BoothStep>('standby');
   const [inputNumber, setInputNumber] = useState('');
@@ -481,7 +478,10 @@ export const BoothView: React.FC<BoothViewProps> = ({
           transaction.get(attendanceRef),
         ]);
 
-        if (!freshSettingsSnap.exists() || !freshSettingsSnap.data().isElectionOpen) {
+        const freshSettingsData = freshSettingsSnap.exists()
+          ? freshSettingsSnap.data({ serverTimestamps: 'estimate' })
+          : null;
+        if (!freshSettingsData || !freshSettingsData.isElectionOpen) {
           throw new Error('ELECTION_CLOSED');
         }
 
@@ -489,13 +489,14 @@ export const BoothView: React.FC<BoothViewProps> = ({
           throw new Error('VOTER_NOT_FOUND');
         }
 
-        if (freshVoterSnap.data().hasVoted === true) {
+        const freshVoterData = freshVoterSnap.data({ serverTimestamps: 'estimate' });
+        if (freshVoterData?.hasVoted === true) {
           throw new Error('ALREADY_VOTED');
         }
 
         const requireAttendance =
-          typeof freshSettingsSnap.data().requireAttendanceBeforeVote === 'boolean'
-            ? freshSettingsSnap.data().requireAttendanceBeforeVote
+          typeof freshSettingsData.requireAttendanceBeforeVote === 'boolean'
+            ? freshSettingsData.requireAttendanceBeforeVote
             : true;
 
         if (requireAttendance && !freshAttendanceSnap.exists()) {
@@ -539,7 +540,6 @@ export const BoothView: React.FC<BoothViewProps> = ({
     }
   };
 
-  const canViewPublicResults = !settings.isElectionOpen || settings.showPublicResults;
   const isTimerCritical = (step === 'ballot' || step === 'summary') && timeLeft <= 10;
 
   return (
@@ -567,8 +567,8 @@ export const BoothView: React.FC<BoothViewProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            {(step === 'ballot' || step === 'summary') && (
+          {(step === 'ballot' || step === 'summary') && (
+            <div className="flex items-center gap-3 shrink-0">
               <div
                 className={`flex items-center gap-2.5 px-4 py-2 rounded-xl border transition-colors ${
                   isTimerCritical
@@ -583,19 +583,8 @@ export const BoothView: React.FC<BoothViewProps> = ({
                   {timeLeft}d
                 </span>
               </div>
-            )}
-
-            {step === 'standby' && canViewPublicResults && (
-              <button
-                type="button"
-                onClick={onNavigateResults}
-                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#1e293b] hover:bg-slate-700 border border-slate-700 text-xs sm:text-sm font-semibold text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <BarChart3 className="w-4 h-4 text-emerald-400" />
-                <span>Hasil Pemilihan</span>
-              </button>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       </header>
 
@@ -641,21 +630,10 @@ export const BoothView: React.FC<BoothViewProps> = ({
                     <h1 className="text-2xl font-bold text-white mb-2">
                       Pemilihan Belum Dibuka
                     </h1>
-                    <p className="text-slate-300 text-sm sm:text-base leading-relaxed mb-6">
+                    <p className="text-slate-300 text-sm sm:text-base leading-relaxed">
                       Bilik suara sedang menunggu panitia mengaktifkan pemilihan.
                       Silakan tunggu arahan petugas di tempat pemungutan suara.
                     </p>
-                    {canViewPublicResults && (
-                      <div className="flex flex-wrap items-center justify-center gap-3">
-                        <button
-                          type="button"
-                          onClick={onNavigateResults}
-                          className="min-h-[56px] px-6 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition-colors cursor-pointer"
-                        >
-                          Lihat Hasil Pemilihan
-                        </button>
-                      </div>
-                    )}
                   </div>
                 ) : (
                   <>

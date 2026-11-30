@@ -69,15 +69,23 @@ export const AdminPanitiaSection: React.FC<AdminPanitiaSectionProps> = ({
     const unsub = onSnapshot(
       q,
       (snap) => {
-        const list: PanitiaUser[] = snap.docs.map((d) => ({
-          id: d.id,
-          email: d.data().email,
-          name: d.data().name,
-          role: d.data().role,
-          active: Boolean(d.data().active),
-          createdAt: d.data().createdAt,
-          updatedAt: d.data().updatedAt,
-        }));
+        const list: PanitiaUser[] = [];
+        snap.docs.forEach((d) => {
+          try {
+            const data = d.data({ serverTimestamps: 'estimate' });
+            list.push({
+              id: d.id,
+              email: String(data.email || ''),
+              name: String(data.name || ''),
+              role: data.role === 'admin' ? 'admin' : 'panitia',
+              active: Boolean(data.active),
+              createdAt: data.createdAt,
+              updatedAt: data.updatedAt,
+            });
+          } catch (docErr) {
+            console.warn(`Melewati dokumen panitia ${d.id} yang tidak valid:`, docErr);
+          }
+        });
         list.sort((a, b) => a.role.localeCompare(b.role) || a.email.localeCompare(b.email));
         setAccounts(list);
       },

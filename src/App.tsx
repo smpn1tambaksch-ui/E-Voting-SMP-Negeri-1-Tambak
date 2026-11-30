@@ -94,7 +94,7 @@ function AppContent() {
       try {
         const panitiaSnap = await getDoc(doc(db, 'panitia', currentUser.uid));
         if (panitiaSnap.exists()) {
-          const data = panitiaSnap.data();
+          const data = panitiaSnap.data({ serverTimestamps: 'estimate' });
           if (!data.active) {
             setPanitiaProfile(null);
             setAdminAuthError('Akun panitia Anda telah dinonaktifkan oleh admin sekolah.');
@@ -159,40 +159,45 @@ function AppContent() {
       doc(db, 'settings', 'election'),
       (snap) => {
         if (snap.exists()) {
-          const data = snap.data();
-          setSettings({
-            schoolName: data.schoolName || DEFAULT_SETTINGS.schoolName,
-            schoolLogoUrl: data.schoolLogoUrl || '',
-            isElectionOpen: Boolean(data.isElectionOpen),
-            voteTimeoutSeconds:
-              typeof data.voteTimeoutSeconds === 'number'
-                ? data.voteTimeoutSeconds
-                : DEFAULT_SETTINGS.voteTimeoutSeconds,
-            resetAfterSubmitSeconds:
-              typeof data.resetAfterSubmitSeconds === 'number'
-                ? data.resetAfterSubmitSeconds
-                : DEFAULT_SETTINGS.resetAfterSubmitSeconds,
-            officerMode: Boolean(data.officerMode),
-            showPublicResults: Boolean(data.showPublicResults),
-            announcement: data.announcement || '',
-            requireAttendanceBeforeVote:
-              typeof data.requireAttendanceBeforeVote === 'boolean'
-                ? data.requireAttendanceBeforeVote
-                : DEFAULT_SETTINGS.requireAttendanceBeforeVote,
-            attendanceResultSeconds:
-              typeof data.attendanceResultSeconds === 'number'
-                ? data.attendanceResultSeconds
-                : DEFAULT_SETTINGS.attendanceResultSeconds,
-            attendanceSoundEnabled:
-              typeof data.attendanceSoundEnabled === 'boolean'
-                ? data.attendanceSoundEnabled
-                : DEFAULT_SETTINGS.attendanceSoundEnabled,
-            lastNomorPemilih:
-              typeof data.lastNomorPemilih === 'number'
-                ? data.lastNomorPemilih
-                : 0,
-            updatedAt: data.updatedAt,
-          });
+          try {
+            const data = snap.data({ serverTimestamps: 'estimate' });
+            setSettings({
+              schoolName: data.schoolName || DEFAULT_SETTINGS.schoolName,
+              schoolLogoUrl: data.schoolLogoUrl || '',
+              isElectionOpen: Boolean(data.isElectionOpen),
+              voteTimeoutSeconds:
+                typeof data.voteTimeoutSeconds === 'number'
+                  ? data.voteTimeoutSeconds
+                  : DEFAULT_SETTINGS.voteTimeoutSeconds,
+              resetAfterSubmitSeconds:
+                typeof data.resetAfterSubmitSeconds === 'number'
+                  ? data.resetAfterSubmitSeconds
+                  : DEFAULT_SETTINGS.resetAfterSubmitSeconds,
+              officerMode: Boolean(data.officerMode),
+              showPublicResults: Boolean(data.showPublicResults),
+              announcement: data.announcement || '',
+              requireAttendanceBeforeVote:
+                typeof data.requireAttendanceBeforeVote === 'boolean'
+                  ? data.requireAttendanceBeforeVote
+                  : DEFAULT_SETTINGS.requireAttendanceBeforeVote,
+              attendanceResultSeconds:
+                typeof data.attendanceResultSeconds === 'number'
+                  ? data.attendanceResultSeconds
+                  : DEFAULT_SETTINGS.attendanceResultSeconds,
+              attendanceSoundEnabled:
+                typeof data.attendanceSoundEnabled === 'boolean'
+                  ? data.attendanceSoundEnabled
+                  : DEFAULT_SETTINGS.attendanceSoundEnabled,
+              lastNomorPemilih:
+                typeof data.lastNomorPemilih === 'number'
+                  ? data.lastNomorPemilih
+                  : 0,
+              updatedAt: data.updatedAt,
+            });
+          } catch (docErr) {
+            console.warn('Dokumen settings/election tidak lengkap, menggunakan default:', docErr);
+            setSettings(DEFAULT_SETTINGS);
+          }
         } else {
           setSettings(DEFAULT_SETTINGS);
         }
@@ -212,18 +217,26 @@ function AppContent() {
     const unsubCandidates = onSnapshot(
       candidatesQuery,
       (snap) => {
-        const list: Candidate[] = snap.docs.map((d) => ({
-          id: d.id,
-          org: d.data().org,
-          number: d.data().number,
-          ketuaName: d.data().ketuaName,
-          wakilName: d.data().wakilName,
-          photoUrl: d.data().photoUrl || '',
-          vision: d.data().vision || '',
-          mission: d.data().mission || '',
-          createdAt: d.data().createdAt,
-          updatedAt: d.data().updatedAt,
-        }));
+        const list: Candidate[] = [];
+        snap.docs.forEach((d) => {
+          try {
+            const data = d.data({ serverTimestamps: 'estimate' });
+            list.push({
+              id: d.id,
+              org: data.org,
+              number: Number(data.number || 0),
+              ketuaName: String(data.ketuaName || ''),
+              wakilName: String(data.wakilName || ''),
+              photoUrl: String(data.photoUrl || ''),
+              vision: String(data.vision || ''),
+              mission: String(data.mission || ''),
+              createdAt: data.createdAt,
+              updatedAt: data.updatedAt,
+            });
+          } catch (docErr) {
+            console.warn(`Melewati dokumen paslon ${d.id} karena format tidak valid:`, docErr);
+          }
+        });
         setCandidates(list);
       },
       (err) => {
@@ -305,6 +318,7 @@ function AppContent() {
         candidates={candidates}
         onBackToBooth={() => navigate('booth')}
         onOpenAttendanceDesk={() => navigate('absen')}
+        onOpenResults={() => navigate('results')}
       />
     );
   }
@@ -314,7 +328,9 @@ function AppContent() {
       <PublicResultsView
         settings={settings}
         candidates={candidates}
+        isStaff={Boolean(user && panitiaProfile)}
         onBackToBooth={() => navigate('booth')}
+        onBackToAdmin={() => navigate('admin')}
       />
     );
   }
@@ -323,7 +339,6 @@ function AppContent() {
     <BoothView
       settings={settings}
       candidates={candidates}
-      onNavigateResults={() => navigate('results')}
     />
   );
 }

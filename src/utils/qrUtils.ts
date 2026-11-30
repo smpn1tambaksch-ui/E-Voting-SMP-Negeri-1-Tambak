@@ -4,13 +4,16 @@
  */
 
 import QRCode from 'qrcode';
-import { AttendanceRecord, Voter } from '../types';
+import { AttendanceRecord, Candidate, Organization, VoteBallot, Voter } from '../types';
 import {
   getCategoryLabel,
   getDisplayNipNik,
   inferJabatanKelompok,
   sortVotersList,
 } from './voterLookup';
+import { timestampToMillis } from './timestamp';
+
+export { timestampToMillis };
 
 /**
  * Menentukan isi teks QR Code untuk pemilih:
@@ -84,26 +87,6 @@ export function downloadBlob(blob: Blob, filename: string): void {
   link.click();
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
-}
-
-/**
- * Mengubah nilai timestamp Firestore / Date menjadi milidetik untuk pengurutan.
- */
-export function timestampToMillis(value: unknown): number {
-  if (!value) return 0;
-  if (typeof value === 'object' && value !== null) {
-    const maybeTs = value as { toMillis?: () => number; toDate?: () => Date; seconds?: number };
-    if (typeof maybeTs.toMillis === 'function') return maybeTs.toMillis();
-    if (typeof maybeTs.toDate === 'function') return maybeTs.toDate().getTime();
-    if (typeof maybeTs.seconds === 'number') return maybeTs.seconds * 1000;
-  }
-  if (value instanceof Date) return value.getTime();
-  if (typeof value === 'number') return value;
-  if (typeof value === 'string') {
-    const parsed = Date.parse(value);
-    return Number.isNaN(parsed) ? 0 : parsed;
-  }
-  return 0;
 }
 
 /**
@@ -209,6 +192,61 @@ export function exportMailMergeCsv(voters: Voter[], filename: string): void {
     escapeCsvCell(getCategoryLabel(v.category)),
     escapeCsvCell(buildQrFileNameForVoter(v)),
   ]);
+
+  const csvContent =
+    '\uFEFF' + [header.join(','), ...body.map((r) => r.join(','))].join('\n');
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  downloadBlob(blob, filename);
+}
+
+/**
+ * Mengekspor cadangan hasil perolehan suara per organisasi (OSIS, PRAMUKA, PMR)
+ * ke file CSV sebelum proses reset hasil pemilihan dijalankan.
+ */
+export function exportElectionResultsCsv(
+  candidates: Candidate[],
+  votes: Array<Pick<VoteBallot, 'osisCandidateId' | 'pramukaCandidateId' | 'pmrCandidateId'>>,
+  filename: string
+): void {
+  const counts: Record<string, number> = {};
+  votes.forEach((v) => {
+    if (v.osisCandidateId) counts[v.osisCandidateId] = (counts[v.osisCandidateId] || 0) + 1;
+    if (v.pramukaCandidateId)
+      counts[v.pramukaCandidateId] = (counts[v.pramukaCandidateId] || 0) + 1;
+    if (v.pmrCandidateId) counts[v.pmrCandidateId] = (counts[v.pmrCandidateId] || 0) + 1;
+  });
+
+  const totalVotes = votes.length;
+  const orgOrder: Organization[] = ['OSIS', 'PRAMUKA', 'PMR'];
+
+  const header = [
+    'Organisasi',
+    'Nomor Paslon',
+    'Ketua & Wakil',
+    'Jumlah Suara',
+    'Persentase',
+    'Total Suara',
+  ];
+
+  const body: string[][] = [];
+  orgOrder.forEach((org) => {
+    const orgCands = candidates
+      .filter((c) => c.org === org)
+      .sort((a, b) => a.number - b.number);
+
+    orgCands.forEach((cand) => {
+      const count = counts[cand.id] || 0;
+      const pct = totalVotes > 0 ? ((count / totalVotes) * 100).toFixed(2) : '0.00';
+      body.push([
+        escapeCsvCell(org),
+        escapeCsvCell(String(cand.number)),
+        escapeCsvCell(`${cand.ketuaName} & ${cand.wakilName}`),
+        escapeCsvCell(String(count)),
+        escapeCsvCell(`${pct}%`),
+        escapeCsvCell(String(totalVotes)),
+      ]);
+    });
+  });
 
   const csvContent =
     '\uFEFF' + [header.join(','), ...body.map((r) => r.join(','))].join('\n');

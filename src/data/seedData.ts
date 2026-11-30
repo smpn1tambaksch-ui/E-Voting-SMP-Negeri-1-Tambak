@@ -18,7 +18,7 @@ import {
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import { DEFAULT_SETTINGS, Organization, Voter, VoterCategory } from '../types';
-import { writeVoterLookupsToBatch } from '../utils/voterLookup';
+import { getKeysForVoter, writeVoterLookupsToBatch } from '../utils/voterLookup';
 
 interface DummyVoter {
   voterNumber: string;
@@ -154,6 +154,17 @@ export const DUMMY_CANDIDATES: DummyCandidate[] = [
   },
 ];
 
+async function queryDocsWithContext(
+  q: ReturnType<typeof query>,
+  collectionPath: string
+) {
+  try {
+    return await getDocs(q);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, collectionPath);
+  }
+}
+
 /**
  * Mengisi ulang seluruh data uji coba (menghapus suara, kehadiran, indeks lookup, kandidat, dan pemilih lama,
  * lalu menuliskan pemilih, lookup index, paslon, contoh kehadiran uji coba, dan pengaturan default).
@@ -164,42 +175,92 @@ export async function resetDummyData(
   currentOpen = false,
   includeSampleAttendance = true
 ): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) {
+    handleFirestoreError(
+      new Error('Sesi login tidak aktif. Silakan masuk ulang sebagai Admin Utama.'),
+      OperationType.WRITE,
+      'resetDummyData'
+    );
+  }
+
+  let currentOp: OperationType = OperationType.WRITE;
+  let currentPath = 'resetDummyData';
+
   try {
-    // 1. Hapus dokumen lama di koleksi votes, attendance, voterLookup, candidates, dan voters
+    // 1. Ambil & hapus dokumen lama di koleksi votes, attendance, voterLookup, candidates, dan voters
     const [votesSnap, attendanceSnap, lookupSnap, candSnap, votersSnap] = await Promise.all([
-      getDocs(query(collection(db, 'votes'), where('electionScope', '==', 'smpn1tambak'))),
-      getDocs(query(collection(db, 'attendance'), where('category', 'in', ['siswa', 'guru', 'karyawan']))),
-      getDocs(query(collection(db, 'voterLookup'), where('voterId', '>=', ''))),
-      getDocs(query(collection(db, 'candidates'), where('org', 'in', ['OSIS', 'PRAMUKA', 'PMR']))),
-      getDocs(query(collection(db, 'voters'), where('category', 'in', ['siswa', 'guru', 'karyawan']))),
+      queryDocsWithContext(
+        query(collection(db, 'votes'), where('electionScope', '==', 'smpn1tambak')),
+        'votes'
+      ),
+      queryDocsWithContext(
+        query(collection(db, 'attendance'), where('category', 'in', ['siswa', 'guru', 'karyawan'])),
+        'attendance'
+      ),
+      queryDocsWithContext(
+        query(collection(db, 'voterLookup'), where('voterId', '>=', '')),
+        'voterLookup'
+      ),
+      queryDocsWithContext(
+        query(collection(db, 'candidates'), where('org', 'in', ['OSIS', 'PRAMUKA', 'PMR'])),
+        'candidates'
+      ),
+      queryDocsWithContext(
+        query(collection(db, 'voters'), where('category', 'in', ['siswa', 'guru', 'karyawan'])),
+        'voters'
+      ),
     ]);
 
-    const refsToDelete = [
-      ...votesSnap.docs.map((d) => d.ref),
-      ...attendanceSnap.docs.map((d) => d.ref),
-      ...lookupSnap.docs.map((d) => d.ref),
-      ...candSnap.docs.map((d) => d.ref),
-      ...votersSnap.docs.map((d) => d.ref),
+    const deleteTasks = [
+      { path: 'votes', refs: votesSnap.docs.map((d) => d.ref) },
+      { path: 'attendance', refs: attendanceSnap.docs.map((d) => d.ref) },
+      { path: 'voterLookup', refs: lookupSnap.docs.map((d) => d.ref) },
+      { path: 'candidates', refs: candSnap.docs.map((d) => d.ref) },
+      { path: 'voters', refs: votersSnap.docs.map((d) => d.ref) },
     ];
 
-    for (let i = 0; i < refsToDelete.length; i += 400) {
-      const batch = writeBatch(db);
-      refsToDelete.slice(i, i + 400).forEach((ref) => batch.delete(ref));
-      await batch.commit();
+    for (const task of deleteTasks) {
+      if (task.refs.length === 0) continue;
+      currentOp = OperationType.DELETE;
+      currentPath = task.path;
+      for (let i = 0; i < task.refs.length; i += 400) {
+        const batch = writeBatch(db);
+        task.refs.slice(i, i + 400).forEach((ref) => batch.delete(ref));
+        await batch.commit();
+      }
     }
 
-    // 2. Tulis pengaturan, paslon uji coba, pemilih uji coba, dan indeks voterLookup
-    const seedBatch = writeBatch(db);
+    // 2. Tulis pengaturan, paslon uji coba, pemilih uji coba, dan indeks voterLookup (chunked <= 400 op)
+    currentOp = OperationType.WRITE;
+    currentPath = 'settings/election & candidates';
+
+    let seedBatch = writeBatch(db);
+    let opCount = 0;
+
+    const flushSeedBatch = async () => {
+      if (opCount > 0) {
+        await seedBatch.commit();
+        seedBatch = writeBatch(db);
+        opCount = 0;
+      }
+    };
+
+    const safeLogo = preserveLogoAndOpen
+      ? String(currentLogo || '').trim().slice(0, 500)
+      : '';
 
     seedBatch.set(doc(db, 'settings', 'election'), {
       ...DEFAULT_SETTINGS,
-      schoolLogoUrl: preserveLogoAndOpen ? currentLogo : '',
-      isElectionOpen: preserveLogoAndOpen ? currentOpen : false,
+      schoolLogoUrl: safeLogo,
+      isElectionOpen: preserveLogoAndOpen ? Boolean(currentOpen) : false,
       lastNomorPemilih: 4,
       updatedAt: serverTimestamp(),
     });
+    opCount += 1;
 
     for (const c of DUMMY_CANDIDATES) {
+      if (opCount >= 380) await flushSeedBatch();
       seedBatch.set(doc(db, 'candidates', c.id), {
         org: c.org,
         number: c.number,
@@ -211,9 +272,28 @@ export async function resetDummyData(
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      opCount += 1;
     }
 
+    currentPath = 'voters & voterLookup';
     for (const v of DUMMY_VOTERS) {
+      const voterObj: Voter = {
+        id: v.voterNumber,
+        voterNumber: v.voterNumber,
+        name: v.name,
+        classOrRole: v.classOrRole,
+        category: v.category,
+        nomorPemilih: v.nomorPemilih,
+        nipNik: v.nipNik,
+        jabatanKelompok: v.jabatanKelompok,
+        hasVoted: false,
+        votedAt: null,
+      };
+      const neededOps = 1 + getKeysForVoter(voterObj).length;
+      if (opCount + neededOps > 380) {
+        await flushSeedBatch();
+      }
+
       const payload: Record<string, unknown> = {
         voterNumber: v.voterNumber,
         name: v.name,
@@ -230,27 +310,16 @@ export async function resetDummyData(
         if (v.jabatanKelompok) payload.jabatanKelompok = v.jabatanKelompok;
       }
       seedBatch.set(doc(db, 'voters', v.voterNumber), payload);
-
-      const voterObj: Voter = {
-        id: v.voterNumber,
-        voterNumber: v.voterNumber,
-        name: v.name,
-        classOrRole: v.classOrRole,
-        category: v.category,
-        nomorPemilih: v.nomorPemilih,
-        nipNik: v.nipNik,
-        jabatanKelompok: v.jabatanKelompok,
-        hasVoted: false,
-        votedAt: null,
-      };
       writeVoterLookupsToBatch(seedBatch, voterObj);
+      opCount += neededOps;
     }
 
-    await seedBatch.commit();
+    await flushSeedBatch();
 
     // 3. Isi 3 contoh data kehadiran uji coba setelah dokumen voters tersimpan
-    const uid = auth.currentUser?.uid;
-    if (includeSampleAttendance && uid) {
+    if (includeSampleAttendance) {
+      currentOp = OperationType.CREATE;
+      currentPath = 'attendance';
       const sampleVoters = [DUMMY_VOTERS[0], DUMMY_VOTERS[1], DUMMY_VOTERS[5]];
       const attBatch = writeBatch(db);
       sampleVoters.forEach((sv, idx) => {
@@ -267,6 +336,10 @@ export async function resetDummyData(
       await attBatch.commit();
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, 'resetDummyData');
+    // Jika error sudah diformat oleh queryDocsWithContext / handleFirestoreError, lempar langsung agar konteks koleksi tetap terjaga
+    if (error instanceof Error && error.message.startsWith('{"error":')) {
+      throw error;
+    }
+    handleFirestoreError(error, currentOp, currentPath);
   }
 }

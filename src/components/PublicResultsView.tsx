@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
-import { ArrowLeft, Lock } from 'lucide-react';
+import { ArrowLeft, Crown, Lock } from 'lucide-react';
 import { db } from '../firebase';
 import { Candidate, ElectionSettings, Organization, VoteBallot } from '../types';
 import { AnimatedNumber } from './AnimatedNumber';
@@ -10,6 +10,8 @@ interface PublicResultsViewProps {
   settings: ElectionSettings;
   candidates: Candidate[];
   onBackToBooth: () => void;
+  isStaff?: boolean;
+  onBackToAdmin?: () => void;
 }
 
 const ORG_LIST: Array<{
@@ -50,12 +52,15 @@ export const PublicResultsView: React.FC<PublicResultsViewProps> = ({
   settings,
   candidates,
   onBackToBooth,
+  isStaff = false,
+  onBackToAdmin,
 }) => {
   const [votes, setVotes] = useState<VoteBallot[]>([]);
   const [loading, setLoading] = useState(true);
   const [permissionDenied, setPermissionDenied] = useState(false);
 
-  const canView = !settings.isElectionOpen || settings.showPublicResults;
+  const canView = isStaff || !settings.isElectionOpen || settings.showPublicResults;
+  const handleBack = isStaff && onBackToAdmin ? onBackToAdmin : onBackToBooth;
 
   useEffect(() => {
     if (!canView) {
@@ -73,13 +78,21 @@ export const PublicResultsView: React.FC<PublicResultsViewProps> = ({
     const unsubscribe = onSnapshot(
       votesQuery,
       (snap) => {
-        const list: VoteBallot[] = snap.docs.map((d) => ({
-          id: d.id,
-          osisCandidateId: d.data().osisCandidateId,
-          pramukaCandidateId: d.data().pramukaCandidateId,
-          pmrCandidateId: d.data().pmrCandidateId,
-          createdAt: d.data().createdAt,
-        }));
+        const list: VoteBallot[] = [];
+        snap.docs.forEach((d) => {
+          try {
+            const data = d.data({ serverTimestamps: 'estimate' });
+            list.push({
+              id: d.id,
+              osisCandidateId: String(data.osisCandidateId || ''),
+              pramukaCandidateId: String(data.pramukaCandidateId || ''),
+              pmrCandidateId: String(data.pmrCandidateId || ''),
+              createdAt: data.createdAt,
+            });
+          } catch (docErr) {
+            console.warn(`Melewati dokumen suara ${d.id} yang tidak valid:`, docErr);
+          }
+        });
         setVotes(list);
         setLoading(false);
       },
@@ -145,11 +158,11 @@ export const PublicResultsView: React.FC<PublicResultsViewProps> = ({
 
           <button
             type="button"
-            onClick={onBackToBooth}
+            onClick={handleBack}
             className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#1e293b] hover:bg-slate-700 border border-slate-700 text-sm font-semibold text-slate-200 transition-colors cursor-pointer"
           >
             <ArrowLeft className="w-4 h-4" />
-            <span>Kembali ke Bilik</span>
+            <span>{isStaff ? 'Kembali ke Dashboard' : 'Kembali ke Bilik'}</span>
           </button>
         </div>
       </header>
@@ -169,10 +182,10 @@ export const PublicResultsView: React.FC<PublicResultsViewProps> = ({
             </p>
             <button
               type="button"
-              onClick={onBackToBooth}
+              onClick={handleBack}
               className="px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold cursor-pointer"
             >
-              Kembali ke Bilik Suara
+              {isStaff ? 'Kembali ke Dashboard' : 'Kembali ke Bilik Suara'}
             </button>
           </div>
         ) : (
@@ -220,28 +233,71 @@ export const PublicResultsView: React.FC<PublicResultsViewProps> = ({
                       </span>
                     </div>
 
-                    <div className="space-y-4">
-                      {org.rows.map(({ candidate, count, pct }) => (
-                        <div key={candidate.id} className="space-y-1.5">
-                          <div className="flex items-center justify-between gap-2 text-sm">
-                            <div className="font-semibold text-white truncate">
-                              <span className="font-mono-num text-slate-400 mr-1.5">
-                                #{candidate.number}
-                              </span>
-                              {candidate.ketuaName} &amp; {candidate.wakilName}
-                            </div>
-                            <div className="font-mono-num text-xs font-bold text-slate-200 shrink-0">
-                              <AnimatedNumber value={count} /> ({pct.toFixed(1)}%)
-                            </div>
-                          </div>
-                          <div className="h-3 rounded-full bg-[#0f172a] overflow-hidden border border-slate-800">
+                    <div className="space-y-3.5">
+                      {(() => {
+                        const maxCount = org.rows.reduce(
+                          (max, r) => (r.count > max ? r.count : max),
+                          0
+                        );
+                        const leaderCount =
+                          org.totalVotes > 0 && maxCount > 0
+                            ? org.rows.filter((r) => r.count === maxCount).length
+                            : 0;
+
+                        return org.rows.map(({ candidate, count, pct }) => {
+                          const isLeader = leaderCount === 1 && count === maxCount;
+                          return (
                             <div
-                              className={`h-full rounded-full bg-gradient-to-r ${org.barGradient} transition-all duration-500`}
-                              style={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
-                            />
-                          </div>
-                        </div>
-                      ))}
+                              key={candidate.id}
+                              className={`rounded-xl p-3 bg-[#0f172a]/75 border flex items-start gap-3.5 transition-colors ${
+                                isLeader
+                                  ? 'border-amber-500/45 shadow-[0_0_20px_rgba(245,158,11,0.08)]'
+                                  : 'border-slate-700/70'
+                              }`}
+                            >
+                              <div className="w-16 sm:w-20 shrink-0">
+                                <DriveImage
+                                  url={candidate.photoUrl}
+                                  alt={`${candidate.ketuaName} & ${candidate.wakilName}`}
+                                  fallbackText={`${candidate.ketuaName} ${candidate.wakilName}`}
+                                  className="rounded-xl border border-slate-700/80"
+                                />
+                              </div>
+
+                              <div className="flex-1 min-w-0 space-y-2">
+                                <div className="text-sm font-semibold text-white leading-snug break-words">
+                                  <span className="font-mono-num text-slate-400 mr-1.5">
+                                    #{candidate.number}
+                                  </span>
+                                  <span>
+                                    {candidate.ketuaName} &amp; {candidate.wakilName}
+                                  </span>
+                                  {isLeader && (
+                                    <span className="ml-2 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-500/15 border border-amber-400/40 text-amber-300 text-[11px] font-bold align-middle">
+                                      <Crown className="w-3 h-3" />
+                                      <span>Unggul</span>
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2 font-mono-num text-xs">
+                                  <span className="text-slate-400">Perolehan</span>
+                                  <span className="font-bold text-slate-200">
+                                    <AnimatedNumber value={count} /> ({pct.toFixed(1)}%)
+                                  </span>
+                                </div>
+
+                                <div className="h-3 rounded-full bg-[#0f172a] overflow-hidden border border-slate-800">
+                                  <div
+                                    className={`h-full rounded-full bg-gradient-to-r ${org.barGradient} transition-all duration-500`}
+                                    style={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
+                                  />
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        });
+                      })()}
                     </div>
                   </section>
                 ))}
