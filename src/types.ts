@@ -7,6 +7,12 @@ export type Organization = 'OSIS' | 'PRAMUKA' | 'PMR';
 
 export type VoterCategory = 'siswa' | 'guru' | 'karyawan';
 
+export type NonStudentGroup =
+  | 'Kepala Sekolah'
+  | 'Wakil Kepala Sekolah'
+  | 'Guru'
+  | 'Tenaga Kependidikan';
+
 export type PanitiaRole = 'admin' | 'panitia';
 
 export interface PanitiaUser {
@@ -19,6 +25,19 @@ export interface PanitiaUser {
   updatedAt?: unknown;
 }
 
+export type AttendanceMethod = 'manual' | 'qr';
+
+export interface AttendanceRecord {
+  id: string; // Sama dengan ID kanonik pemilih (voter.id) untuk mencegah catatan ganda
+  voterNumber: string;
+  name: string;
+  classOrRole: string;
+  category: VoterCategory;
+  checkedInAt?: unknown;
+  checkedInBy: string;
+  method: AttendanceMethod;
+}
+
 export interface ElectionSettings {
   schoolName: string;
   schoolLogoUrl: string;
@@ -28,6 +47,10 @@ export interface ElectionSettings {
   officerMode: boolean;
   showPublicResults: boolean;
   announcement: string;
+  requireAttendanceBeforeVote: boolean;
+  attendanceResultSeconds: number;
+  attendanceSoundEnabled: boolean;
+  lastNomorPemilih?: number;
   updatedAt?: unknown;
 }
 
@@ -45,11 +68,14 @@ export interface Candidate {
 }
 
 export interface Voter {
-  id: string; // Sama dengan voterNumber (NISN/NIP/NIK)
+  id: string; // ID kanonik dokumen di koleksi voters (sama dengan voterNumber)
   voterNumber: string;
   name: string;
   classOrRole: string;
   category: VoterCategory;
+  nomorPemilih?: string; // Hanya untuk non-siswa (format 001, 002, dst; siswa kosong)
+  nipNik?: string; // NIP/NIK untuk non-siswa (opsional jika hanya memakai nomor pemilih)
+  jabatanKelompok?: string; // Kepala Sekolah / Guru / Tenaga Kependidikan
   hasVoted: boolean;
   votedAt: unknown | null;
   createdAt?: unknown;
@@ -65,14 +91,31 @@ export interface VoteBallot {
   createdAt?: unknown;
 }
 
-export type AppView = 'booth' | 'results' | 'admin';
+export interface AuditLogEntry {
+  id: string;
+  action: 'bulk_delete_voters' | 'delete_voter';
+  adminUid: string;
+  adminName: string;
+  adminEmail: string;
+  scopeSummary: string;
+  deletedCount: number;
+  failedCount: number;
+  attendanceDeletedCount: number;
+  electionOpenAtDelete: boolean;
+  backupDownloaded: boolean;
+  createdAt?: unknown;
+}
+
+export type AppView = 'booth' | 'results' | 'admin' | 'absen';
 
 export type AdminMenuTab =
   | 'beranda'
   | 'quick-count'
+  | 'daftar-hadir'
   | 'belum-memilih'
   | 'paslon'
   | 'pemilih'
+  | 'qr-undangan'
   | 'kelola-panitia'
   | 'pengaturan';
 
@@ -85,4 +128,8 @@ export const DEFAULT_SETTINGS: ElectionSettings = {
   officerMode: false,
   showPublicResults: false,
   announcement: 'Gunakan hak suara Anda secara jujur, rahasia, dan bertanggung jawab.',
+  requireAttendanceBeforeVote: true,
+  attendanceResultSeconds: 4,
+  attendanceSoundEnabled: true,
+  lastNomorPemilih: 0,
 };

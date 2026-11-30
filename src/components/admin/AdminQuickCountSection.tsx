@@ -2,6 +2,12 @@ import React, { useMemo, useState } from 'react';
 import { Download, Search } from 'lucide-react';
 import { Candidate, Organization, VoteBallot, Voter, VoterCategory } from '../../types';
 import { exportVotersToCsv } from '../../utils/driveImage';
+import {
+  getCategoryLabel,
+  getDisplayNipNik,
+  matchesVoterSearch,
+  sortVotersList,
+} from '../../utils/voterLookup';
 import { AnimatedNumber } from '../AnimatedNumber';
 import { DriveImage } from '../DriveImage';
 
@@ -66,7 +72,7 @@ export const AdminQuickCountSection: React.FC<AdminQuickCountSectionProps> = ({
     const byCategory: Array<{ key: VoterCategory; label: string; voted: number; total: number }> = [
       { key: 'siswa', label: 'Siswa', voted: 0, total: 0 },
       { key: 'guru', label: 'Guru', voted: 0, total: 0 },
-      { key: 'karyawan', label: 'Karyawan', voted: 0, total: 0 },
+      { key: 'karyawan', label: 'Tenaga Kependidikan', voted: 0, total: 0 },
     ];
 
     const classMap = new Map<string, { voted: number; total: number }>();
@@ -95,18 +101,11 @@ export const AdminQuickCountSection: React.FC<AdminQuickCountSectionProps> = ({
   }, [voters]);
 
   const notVotedList = useMemo(() => {
-    return voters
+    const matching = voters
       .filter((v) => !v.hasVoted)
       .filter((v) => (catFilter === 'all' ? true : v.category === catFilter))
-      .filter((v) => {
-        if (!searchTerm.trim()) return true;
-        const q = searchTerm.toLowerCase();
-        return (
-          v.name.toLowerCase().includes(q) ||
-          v.voterNumber.toLowerCase().includes(q) ||
-          v.classOrRole.toLowerCase().includes(q)
-        );
-      });
+      .filter((v) => matchesVoterSearch(v, searchTerm));
+    return sortVotersList(matching);
   }, [voters, catFilter, searchTerm]);
 
   const handleExportQuickCountCsv = () => {
@@ -142,7 +141,7 @@ export const AdminQuickCountSection: React.FC<AdminQuickCountSectionProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Kartu Sorotan Partisipasi (latar cokelat gelap, border emas dengan glow, bar kuning-oranye) */}
+      {/* Kartu Sorotan Partisipasi */}
       {showFullBreakdown && (
         <section className="rounded-2xl bg-[#271c12] border border-amber-500/45 shadow-[0_0_28px_rgba(245,158,11,0.12)] p-6 space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -185,7 +184,7 @@ export const AdminQuickCountSection: React.FC<AdminQuickCountSectionProps> = ({
                       key={cat.key}
                       className="rounded-xl bg-[#1a120b] border border-amber-500/20 p-3"
                     >
-                      <div className="text-xs text-amber-200/70">{cat.label}</div>
+                      <div className="text-xs text-amber-200/70 truncate">{cat.label}</div>
                       <div className="font-mono-num text-base font-bold text-white mt-0.5">
                         {cat.voted}/{cat.total}
                       </div>
@@ -228,7 +227,6 @@ export const AdminQuickCountSection: React.FC<AdminQuickCountSectionProps> = ({
       {/* Tab Pill Besar Organisasi + Sub-Tab */}
       <div className="bg-[#1e293b] border border-slate-700/80 rounded-2xl p-6 space-y-6">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          {/* Pill Tab Organisasi */}
           <div className="flex items-center gap-2 flex-wrap">
             {ORGS.map((org) => {
               const isActive = selectedOrg === org.key;
@@ -250,7 +248,6 @@ export const AdminQuickCountSection: React.FC<AdminQuickCountSectionProps> = ({
             })}
           </div>
 
-          {/* Sub-Tab Lebih Kecil */}
           <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#0f172a] border border-slate-700 self-start">
             <button
               type="button"
@@ -370,7 +367,7 @@ export const AdminQuickCountSection: React.FC<AdminQuickCountSectionProps> = ({
                   type="text"
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
-                  placeholder="Cari nama, NISN/NIP, atau kelas..."
+                  placeholder="Cari Nomor Pemilih, nama, NISN/NIP, atau kelas..."
                   className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#0f172a] border border-slate-700 text-sm text-white outline-none focus:border-blue-500"
                 />
               </div>
@@ -381,13 +378,13 @@ export const AdminQuickCountSection: React.FC<AdminQuickCountSectionProps> = ({
                     key={cat}
                     type="button"
                     onClick={() => setCatFilter(cat)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold capitalize cursor-pointer ${
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
                       catFilter === cat
                         ? 'bg-blue-600 text-white'
                         : 'bg-[#0f172a] border border-slate-700 text-slate-300'
                     }`}
                   >
-                    {cat === 'all' ? 'Semua' : cat}
+                    {cat === 'all' ? 'Semua' : getCategoryLabel(cat)}
                   </button>
                 ))}
               </div>
@@ -402,22 +399,32 @@ export const AdminQuickCountSection: React.FC<AdminQuickCountSectionProps> = ({
                 <table className="w-full text-left text-sm">
                   <thead className="bg-[#0f172a] text-xs text-slate-400 uppercase">
                     <tr>
+                      <th className="px-4 py-3">Nomor Pemilih</th>
                       <th className="px-4 py-3">NISN / NIP / NIK</th>
                       <th className="px-4 py-3">Nama</th>
-                      <th className="px-4 py-3">Kelas / Jabatan</th>
+                      <th className="px-4 py-3">Jabatan / Kelas</th>
                       <th className="px-4 py-3">Kategori</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800">
                     {notVotedList.slice(0, 12).map((v) => (
                       <tr key={v.id} className="hover:bg-slate-800/40">
+                        <td className="px-4 py-2.5 font-mono-num">
+                          {v.category === 'siswa' ? (
+                            <span className="text-slate-600">—</span>
+                          ) : v.nomorPemilih ? (
+                            <span className="font-bold text-emerald-400">{v.nomorPemilih}</span>
+                          ) : (
+                            <span className="text-slate-500">—</span>
+                          )}
+                        </td>
                         <td className="px-4 py-2.5 font-mono-num text-slate-300">
-                          {v.voterNumber}
+                          {getDisplayNipNik(v) || '—'}
                         </td>
                         <td className="px-4 py-2.5 font-semibold text-white">{v.name}</td>
                         <td className="px-4 py-2.5 text-slate-300">{v.classOrRole}</td>
-                        <td className="px-4 py-2.5 capitalize text-amber-400 font-medium">
-                          {v.category}
+                        <td className="px-4 py-2.5 text-amber-400 font-medium">
+                          {getCategoryLabel(v.category)}
                         </td>
                       </tr>
                     ))}

@@ -1,8 +1,9 @@
 /**
  * Data uji coba (dummy) untuk E-Voting SMP Negeri 1 Tambak:
- * - 5 Siswa
- * - 2 Guru
- * - 1 Karyawan
+ * - 5 Siswa (hanya NISN, tanpa Nomor Pemilih)
+ * - 1 Kepala Sekolah (Nomor Pemilih 001)
+ * - 2 Guru (Nomor Pemilih 002, 003)
+ * - 1 Tenaga Kependidikan (Nomor Pemilih 004)
  * - 2 Paslon per organisasi (OSIS, Pramuka, PMR)
  */
 
@@ -15,14 +16,18 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
-import { DEFAULT_SETTINGS, Organization, VoterCategory } from '../types';
+import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { DEFAULT_SETTINGS, Organization, Voter, VoterCategory } from '../types';
+import { writeVoterLookupsToBatch } from '../utils/voterLookup';
 
 interface DummyVoter {
   voterNumber: string;
   name: string;
   classOrRole: string;
   category: VoterCategory;
+  nomorPemilih?: string;
+  nipNik?: string;
+  jabatanKelompok?: string;
 }
 
 interface DummyCandidate {
@@ -42,9 +47,42 @@ export const DUMMY_VOTERS: DummyVoter[] = [
   { voterNumber: '0091234503', name: 'Dimas Aditya Saputra', classOrRole: '8A', category: 'siswa' },
   { voterNumber: '0091234504', name: 'Nabila Putri Rahmawati', classOrRole: '8B', category: 'siswa' },
   { voterNumber: '0091234505', name: 'Rizky Maulana Hakim', classOrRole: '7A', category: 'siswa' },
-  { voterNumber: '198405122010011001', name: 'Budi Santoso, S.Pd.', classOrRole: 'Guru IPA', category: 'guru' },
-  { voterNumber: '198811232015022002', name: 'Ratna Dewi Lestari, M.Pd.', classOrRole: 'Guru Bahasa Indonesia', category: 'guru' },
-  { voterNumber: '199203152019031003', name: 'Hendro Wijaya', classOrRole: 'Staf Tata Usaha', category: 'karyawan' },
+  {
+    voterNumber: '197004101995121001',
+    nipNik: '197004101995121001',
+    nomorPemilih: '001',
+    name: 'Drs. H. Ahmad Subekti, M.Pd.',
+    classOrRole: 'Kepala Sekolah',
+    jabatanKelompok: 'Kepala Sekolah',
+    category: 'guru',
+  },
+  {
+    voterNumber: '198405122010011001',
+    nipNik: '198405122010011001',
+    nomorPemilih: '002',
+    name: 'Budi Santoso, S.Pd.',
+    classOrRole: 'Guru IPA',
+    jabatanKelompok: 'Guru',
+    category: 'guru',
+  },
+  {
+    voterNumber: '198811232015022002',
+    nipNik: '198811232015022002',
+    nomorPemilih: '003',
+    name: 'Ratna Dewi Lestari, M.Pd.',
+    classOrRole: 'Guru Bahasa Indonesia',
+    jabatanKelompok: 'Guru',
+    category: 'guru',
+  },
+  {
+    voterNumber: '199203152019031003',
+    nipNik: '199203152019031003',
+    nomorPemilih: '004',
+    name: 'Hendro Wijaya',
+    classOrRole: 'Staf Tata Usaha',
+    jabatanKelompok: 'Tenaga Kependidikan',
+    category: 'karyawan',
+  },
 ];
 
 export const DUMMY_CANDIDATES: DummyCandidate[] = [
@@ -117,38 +155,47 @@ export const DUMMY_CANDIDATES: DummyCandidate[] = [
 ];
 
 /**
- * Mengisi ulang seluruh data uji coba (menghapus suara, kandidat, dan pemilih lama,
- * lalu menuliskan 8 pemilih, 6 paslon, dan pengaturan default).
+ * Mengisi ulang seluruh data uji coba (menghapus suara, kehadiran, indeks lookup, kandidat, dan pemilih lama,
+ * lalu menuliskan pemilih, lookup index, paslon, contoh kehadiran uji coba, dan pengaturan default).
  */
-export async function resetDummyData(preserveLogoAndOpen = false, currentLogo = '', currentOpen = false): Promise<void> {
+export async function resetDummyData(
+  preserveLogoAndOpen = false,
+  currentLogo = '',
+  currentOpen = false,
+  includeSampleAttendance = true
+): Promise<void> {
   try {
-    // 1. Hapus dokumen lama di koleksi votes, candidates, dan voters
-    const [votesSnap, candSnap, votersSnap] = await Promise.all([
+    // 1. Hapus dokumen lama di koleksi votes, attendance, voterLookup, candidates, dan voters
+    const [votesSnap, attendanceSnap, lookupSnap, candSnap, votersSnap] = await Promise.all([
       getDocs(query(collection(db, 'votes'), where('electionScope', '==', 'smpn1tambak'))),
+      getDocs(query(collection(db, 'attendance'), where('category', 'in', ['siswa', 'guru', 'karyawan']))),
+      getDocs(query(collection(db, 'voterLookup'), where('voterId', '>=', ''))),
       getDocs(query(collection(db, 'candidates'), where('org', 'in', ['OSIS', 'PRAMUKA', 'PMR']))),
       getDocs(query(collection(db, 'voters'), where('category', 'in', ['siswa', 'guru', 'karyawan']))),
     ]);
 
     const refsToDelete = [
       ...votesSnap.docs.map((d) => d.ref),
+      ...attendanceSnap.docs.map((d) => d.ref),
+      ...lookupSnap.docs.map((d) => d.ref),
       ...candSnap.docs.map((d) => d.ref),
       ...votersSnap.docs.map((d) => d.ref),
     ];
 
-    // Batas Firestore batch = 500 operasi
     for (let i = 0; i < refsToDelete.length; i += 400) {
       const batch = writeBatch(db);
       refsToDelete.slice(i, i + 400).forEach((ref) => batch.delete(ref));
       await batch.commit();
     }
 
-    // 2. Tulis pengaturan, paslon uji coba, dan pemilih uji coba
+    // 2. Tulis pengaturan, paslon uji coba, pemilih uji coba, dan indeks voterLookup
     const seedBatch = writeBatch(db);
 
     seedBatch.set(doc(db, 'settings', 'election'), {
       ...DEFAULT_SETTINGS,
       schoolLogoUrl: preserveLogoAndOpen ? currentLogo : '',
       isElectionOpen: preserveLogoAndOpen ? currentOpen : false,
+      lastNomorPemilih: 4,
       updatedAt: serverTimestamp(),
     });
 
@@ -167,7 +214,7 @@ export async function resetDummyData(preserveLogoAndOpen = false, currentLogo = 
     }
 
     for (const v of DUMMY_VOTERS) {
-      seedBatch.set(doc(db, 'voters', v.voterNumber), {
+      const payload: Record<string, unknown> = {
         voterNumber: v.voterNumber,
         name: v.name,
         classOrRole: v.classOrRole,
@@ -176,10 +223,49 @@ export async function resetDummyData(preserveLogoAndOpen = false, currentLogo = 
         votedAt: null,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (v.category !== 'siswa') {
+        if (v.nomorPemilih) payload.nomorPemilih = v.nomorPemilih;
+        if (v.nipNik) payload.nipNik = v.nipNik;
+        if (v.jabatanKelompok) payload.jabatanKelompok = v.jabatanKelompok;
+      }
+      seedBatch.set(doc(db, 'voters', v.voterNumber), payload);
+
+      const voterObj: Voter = {
+        id: v.voterNumber,
+        voterNumber: v.voterNumber,
+        name: v.name,
+        classOrRole: v.classOrRole,
+        category: v.category,
+        nomorPemilih: v.nomorPemilih,
+        nipNik: v.nipNik,
+        jabatanKelompok: v.jabatanKelompok,
+        hasVoted: false,
+        votedAt: null,
+      };
+      writeVoterLookupsToBatch(seedBatch, voterObj);
     }
 
     await seedBatch.commit();
+
+    // 3. Isi 3 contoh data kehadiran uji coba setelah dokumen voters tersimpan
+    const uid = auth.currentUser?.uid;
+    if (includeSampleAttendance && uid) {
+      const sampleVoters = [DUMMY_VOTERS[0], DUMMY_VOTERS[1], DUMMY_VOTERS[5]];
+      const attBatch = writeBatch(db);
+      sampleVoters.forEach((sv, idx) => {
+        attBatch.set(doc(db, 'attendance', sv.voterNumber), {
+          voterNumber: sv.voterNumber,
+          name: sv.name,
+          classOrRole: sv.classOrRole,
+          category: sv.category,
+          checkedInAt: serverTimestamp(),
+          checkedInBy: uid,
+          method: idx === 1 ? 'manual' : 'qr',
+        });
+      });
+      await attBatch.commit();
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'resetDummyData');
   }

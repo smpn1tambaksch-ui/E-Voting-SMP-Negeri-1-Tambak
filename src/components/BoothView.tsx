@@ -1,26 +1,34 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  collection,
   doc,
   getDoc,
   runTransaction,
   serverTimestamp,
 } from 'firebase/firestore';
+import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
   BarChart3,
+  Camera,
+  CameraOff,
   Check,
   CheckCircle2,
   Clock,
+  QrCode,
+  RefreshCw,
   ShieldCheck,
   UserCheck,
 } from 'lucide-react';
 import { db } from '../firebase';
 import { Candidate, ElectionSettings, Organization, Voter } from '../types';
-import { sanitizeVoterId } from '../utils/driveImage';
+import {
+  getCategoryLabel,
+  getDisplayNipNik,
+  resolveVoterByInput,
+} from '../utils/voterLookup';
 import { DriveImage } from './DriveImage';
 
 interface BoothViewProps {
@@ -30,6 +38,8 @@ interface BoothViewProps {
 }
 
 type BoothStep = 'standby' | 'confirm' | 'ballot' | 'summary' | 'thanks';
+
+const BOOTH_QR_READER_ID = 'spensata-booth-qr-reader';
 
 const ORG_CONFIG: Record<
   Organization,
@@ -94,7 +104,8 @@ function parseMissionLines(mission: string): string[] {
 
 /**
  * Halaman Bilik Suara (Pemilih) yang dirancang sederhana, responsif,
- * ramah layar sentuh (tombol >= 56px), dengan timer sesi otomatis.
+ * ramah layar sentuh (tombol >= 56px), mendukung input NISN / Nomor Pemilih / NIP / NIK
+ * serta pemindaian QR Code (kamera & scanner USB), dengan timer sesi otomatis.
  */
 export const BoothView: React.FC<BoothViewProps> = ({
   settings,
@@ -116,7 +127,17 @@ export const BoothView: React.FC<BoothViewProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
-  // Ref pengunci untuk mencegah double-submit saat klik cepat bersamaan
+  // State Kamera Scan QR Bilik
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [cameraStatus, setCameraStatus] = useState<'idle' | 'starting' | 'active'>('idle');
+  const [cameras, setCameras] = useState<Array<{ id: string; label: string }>>([]);
+  const [selectedCameraId, setSelectedCameraId] = useState<string>('');
+
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const scannerRef = useRef<Html5Qrcode | null>(null);
+  const lookupLockRef = useRef(false);
+  const lastScanRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
   const submitLockRef = useRef(false);
 
   const candidatesByOrg = useMemo(() => {
@@ -136,18 +157,49 @@ export const BoothView: React.FC<BoothViewProps> = ({
     return map;
   }, [candidates]);
 
-  const resetToStandby = useCallback((notice?: string) => {
-    setStep('standby');
-    setInputNumber('');
-    setActiveVoter(null);
-    setActiveOrg('OSIS');
-    setSelections({});
-    setLookupError(null);
-    setSubmitError(null);
-    setIsSubmitting(false);
-    submitLockRef.current = false;
-    setTimeoutNotice(notice ?? null);
+  const stopScanner = useCallback(async () => {
+    const instance = scannerRef.current;
+    scannerRef.current = null;
+    setCameraStatus('idle');
+    if (instance) {
+      try {
+        if (instance.isScanning) {
+          await instance.stop();
+        }
+        instance.clear();
+      } catch {
+        // Abaikan error saat scanner sudah berhenti
+      }
+    }
   }, []);
+
+  const resetToStandby = useCallback(
+    (notice?: string) => {
+      setStep('standby');
+      setInputNumber('');
+      setActiveVoter(null);
+      setActiveOrg('OSIS');
+      setSelections({});
+      setLookupError(null);
+      setSubmitError(null);
+      setIsSubmitting(false);
+      submitLockRef.current = false;
+      lookupLockRef.current = false;
+      setTimeoutNotice(notice ?? null);
+      window.setTimeout(() => {
+        inputRef.current?.focus();
+      }, 60);
+    },
+    []
+  );
+
+  // Tutup kamera jika keluar dari langkah standby atau pemilihan ditutup
+  useEffect(() => {
+    if (step !== 'standby' || !settings.isElectionOpen) {
+      setCameraOpen(false);
+      void stopScanner();
+    }
+  }, [step, settings.isElectionOpen, stopScanner]);
 
   // Hitung mundur timer memilih saat sesi bilik aktif (ballot / summary)
   useEffect(() => {
@@ -193,77 +245,189 @@ export const BoothView: React.FC<BoothViewProps> = ({
     return () => window.clearInterval(timer);
   }, [step, resetToStandby]);
 
-  // Cari data pemilih berdasarkan NISN / NIP / NIK (tanpa PIN)
+  // Fungsi pencarian bersama untuk input manual, scanner USB, maupun kamera QR
+  const performVoterLookup = useCallback(
+    async (rawValue: string) => {
+      if (lookupLockRef.current) return;
+      setLookupError(null);
+      setTimeoutNotice(null);
+
+      if (!settings.isElectionOpen) {
+        setLookupError('Pemilihan saat ini sedang ditutup oleh panitia.');
+        return;
+      }
+
+      if (!rawValue.trim()) {
+        setLookupError(
+          'Masukkan NISN (siswa) atau Nomor Pemilih / NIP / NIK (guru & tenaga kependidikan).'
+        );
+        return;
+      }
+
+      const missingOrg = ORG_ORDER.find((org) => candidatesByOrg[org].length === 0);
+      if (missingOrg) {
+        setLookupError(
+          `Daftar paslon untuk organisasi ${missingOrg} belum tersedia. Hubungi panitia untuk melengkapi data paslon.`
+        );
+        return;
+      }
+
+      lookupLockRef.current = true;
+      setLookupLoading(true);
+      try {
+        const { voter, normalizedKey } = await resolveVoterByInput(rawValue);
+        if (!normalizedKey) {
+          setLookupError(
+            'Nomor identitas tidak valid. Periksa kembali NISN, Nomor Pemilih, NIP, atau NIK Anda.'
+          );
+          return;
+        }
+
+        if (!voter) {
+          setLookupError(
+            `Nomor "${normalizedKey}" tidak ditemukan dalam daftar pemilih tetap. Periksa kembali atau hubungi panitia.`
+          );
+          return;
+        }
+
+        if (voter.hasVoted) {
+          setLookupError(
+            `Pemilih atas nama ${voter.name} (${voter.classOrRole}) sudah menggunakan hak suaranya dan tidak dapat memilih kembali.`
+          );
+          return;
+        }
+
+        // Periksa kehadiran di meja registrasi menggunakan ID kanonik pemilih (voter.id)
+        if (settings.requireAttendanceBeforeVote) {
+          const attendanceSnap = await getDoc(doc(db, 'attendance', voter.id));
+          if (!attendanceSnap.exists()) {
+            setLookupError(
+              'Anda belum tercatat hadir. Silakan lapor ke meja registrasi.'
+            );
+            return;
+          }
+        }
+
+        setCameraOpen(false);
+        await stopScanner();
+
+        setActiveVoter(voter);
+        setSelections({});
+        setActiveOrg('OSIS');
+
+        if (settings.officerMode) {
+          setTimeLeft(settings.voteTimeoutSeconds);
+          setStep('ballot');
+        } else {
+          setStep('confirm');
+        }
+      } catch (err) {
+        console.error('Gagal memeriksa data pemilih:', err);
+        setLookupError('Terjadi kendala saat memeriksa data pemilih. Coba beberapa saat lagi.');
+      } finally {
+        lookupLockRef.current = false;
+        setLookupLoading(false);
+      }
+    },
+    [
+      settings.isElectionOpen,
+      settings.requireAttendanceBeforeVote,
+      settings.officerMode,
+      settings.voteTimeoutSeconds,
+      candidatesByOrg,
+      stopScanner,
+    ]
+  );
+
+  // Mulai kamera scanner QR saat cameraOpen = true di langkah standby
+  useEffect(() => {
+    if (!cameraOpen || step !== 'standby' || !settings.isElectionOpen) {
+      void stopScanner();
+      return;
+    }
+
+    let cancelled = false;
+    const startScanner = async () => {
+      setCameraError(null);
+      setCameraStatus('starting');
+
+      try {
+        const availableCameras = await Html5Qrcode.getCameras();
+        if (cancelled) return;
+        setCameras(availableCameras);
+
+        const targetCameraId =
+          selectedCameraId ||
+          availableCameras.find((c) => /back|rear|environment|belakang/i.test(c.label))?.id ||
+          availableCameras[0]?.id;
+
+        if (!targetCameraId) {
+          setCameraError('Kamera tidak ditemukan pada perangkat ini.');
+          setCameraStatus('idle');
+          return;
+        }
+
+        if (!selectedCameraId) {
+          setSelectedCameraId(targetCameraId);
+        }
+
+        const html5Qr = new Html5Qrcode(BOOTH_QR_READER_ID, {
+          formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE],
+          verbose: false,
+        });
+        scannerRef.current = html5Qr;
+
+        await html5Qr.start(
+          targetCameraId,
+          {
+            fps: 10,
+            qrbox: { width: 220, height: 220 },
+            aspectRatio: 1.3333,
+          },
+          (decodedText) => {
+            const nowMs = Date.now();
+            if (
+              lastScanRef.current.code === decodedText &&
+              nowMs - lastScanRef.current.at < 2500
+            ) {
+              return;
+            }
+            if (lookupLockRef.current) return;
+
+            lastScanRef.current = { code: decodedText, at: nowMs };
+            setInputNumber(decodedText);
+            void performVoterLookup(decodedText);
+          },
+          () => {
+            // Frame tidak mengandung QR
+          }
+        );
+
+        if (!cancelled) {
+          setCameraStatus('active');
+        }
+      } catch (err) {
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : '';
+        if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('notallowed')) {
+          setCameraError('Izin akses kamera ditolak browser.');
+        } else {
+          setCameraError('Kamera tidak dapat dibuka pada perangkat ini.');
+        }
+        setCameraStatus('idle');
+      }
+    };
+
+    void startScanner();
+    return () => {
+      cancelled = true;
+      void stopScanner();
+    };
+  }, [cameraOpen, step, settings.isElectionOpen, selectedCameraId, performVoterLookup, stopScanner]);
+
   const handleLookupVoter = async (e: React.FormEvent) => {
     e.preventDefault();
-    setLookupError(null);
-    setTimeoutNotice(null);
-
-    if (!settings.isElectionOpen) {
-      setLookupError('Pemilihan saat ini sedang ditutup oleh panitia.');
-      return;
-    }
-
-    const sanitized = sanitizeVoterId(inputNumber);
-    if (!sanitized) {
-      setLookupError('Masukkan nomor NISN (siswa) atau NIP/NIK (guru/karyawan) yang valid.');
-      return;
-    }
-
-    // Pastikan setiap organisasi memiliki minimal 1 paslon sebelum sesi dimulai
-    const missingOrg = ORG_ORDER.find((org) => candidatesByOrg[org].length === 0);
-    if (missingOrg) {
-      setLookupError(
-        `Daftar paslon untuk organisasi ${missingOrg} belum tersedia. Hubungi panitia untuk melengkapi data paslon.`
-      );
-      return;
-    }
-
-    setLookupLoading(true);
-    try {
-      const voterSnap = await getDoc(doc(db, 'voters', sanitized));
-      if (!voterSnap.exists()) {
-        setLookupError(
-          `Nomor "${sanitized}" tidak ditemukan dalam daftar pemilih tetap. Periksa kembali atau hubungi panitia.`
-        );
-        return;
-      }
-
-      const data = voterSnap.data();
-      const voter: Voter = {
-        id: voterSnap.id,
-        voterNumber: data.voterNumber,
-        name: data.name,
-        classOrRole: data.classOrRole,
-        category: data.category,
-        hasVoted: Boolean(data.hasVoted),
-        votedAt: data.votedAt ?? null,
-      };
-
-      if (voter.hasVoted) {
-        setLookupError(
-          `Pemilih atas nama ${voter.name} (${voter.classOrRole}) sudah menggunakan hak suaranya dan tidak dapat memilih kembali.`
-        );
-        return;
-      }
-
-      setActiveVoter(voter);
-      setSelections({});
-      setActiveOrg('OSIS');
-
-      // Jika Mode Petugas aktif, panitia mengaktifkan sesi langsung ke surat suara tanpa pemilih mengetik ulang
-      if (settings.officerMode) {
-        setTimeLeft(settings.voteTimeoutSeconds);
-        setStep('ballot');
-      } else {
-        setStep('confirm');
-      }
-    } catch (err) {
-      console.error('Gagal memeriksa data pemilih:', err);
-      setLookupError('Terjadi kendala saat memeriksa data pemilih. Coba beberapa saat lagi.');
-    } finally {
-      setLookupLoading(false);
-    }
+    await performVoterLookup(inputNumber);
   };
 
   // Konfirmasi identitas ("Ini saya") lalu mulai timer sesi bilik
@@ -291,7 +455,7 @@ export const BoothView: React.FC<BoothViewProps> = ({
     }
   };
 
-  // Kirim suara secara atomik menggunakan Firestore Transaction (mencegah suara ganda & menjaga kerahasiaan)
+  // Kirim suara secara atomik menggunakan Firestore Transaction (mengunci ID kanonik pemilih)
   const handleSubmitBallot = async () => {
     if (!activeVoter || !allSelected || submitLockRef.current || isSubmitting) return;
 
@@ -306,14 +470,15 @@ export const BoothView: React.FC<BoothViewProps> = ({
     try {
       const voterRef = doc(db, 'voters', activeVoter.id);
       const settingsRef = doc(db, 'settings', 'election');
-      // ID acak dokumen suara anonim (tidak mengandung ID pemilih)
+      const attendanceRef = doc(db, 'attendance', activeVoter.id);
       const ballotId = `v_${crypto.randomUUID().replace(/-/g, '')}`;
       const voteRef = doc(db, 'votes', ballotId);
 
       await runTransaction(db, async (transaction) => {
-        const [freshSettingsSnap, freshVoterSnap] = await Promise.all([
+        const [freshSettingsSnap, freshVoterSnap, freshAttendanceSnap] = await Promise.all([
           transaction.get(settingsRef),
           transaction.get(voterRef),
+          transaction.get(attendanceRef),
         ]);
 
         if (!freshSettingsSnap.exists() || !freshSettingsSnap.data().isElectionOpen) {
@@ -326,6 +491,15 @@ export const BoothView: React.FC<BoothViewProps> = ({
 
         if (freshVoterSnap.data().hasVoted === true) {
           throw new Error('ALREADY_VOTED');
+        }
+
+        const requireAttendance =
+          typeof freshSettingsSnap.data().requireAttendanceBeforeVote === 'boolean'
+            ? freshSettingsSnap.data().requireAttendanceBeforeVote
+            : true;
+
+        if (requireAttendance && !freshAttendanceSnap.exists()) {
+          throw new Error('NOT_CHECKED_IN');
         }
 
         // 1. Kunci status pemilih di koleksi voters
@@ -351,6 +525,8 @@ export const BoothView: React.FC<BoothViewProps> = ({
       const code = err instanceof Error ? err.message : '';
       if (code === 'ALREADY_VOTED') {
         setSubmitError('Suara atas identitas ini sudah tercatat sebelumnya.');
+      } else if (code === 'NOT_CHECKED_IN') {
+        setSubmitError('Anda belum tercatat hadir. Silakan lapor ke meja registrasi.');
       } else if (code === 'ELECTION_CLOSED') {
         setSubmitError('Pemilihan baru saja ditutup oleh panitia.');
       } else {
@@ -391,7 +567,6 @@ export const BoothView: React.FC<BoothViewProps> = ({
             </div>
           </div>
 
-          {/* Kanan: Hitung mundur sesi atau tombol navigasi standby */}
           <div className="flex items-center gap-3 shrink-0">
             {(step === 'ballot' || step === 'summary') && (
               <div
@@ -484,22 +659,44 @@ export const BoothView: React.FC<BoothViewProps> = ({
                   </div>
                 ) : (
                   <>
-                    <div className="mb-6">
-                      <div className="text-xs font-semibold uppercase tracking-wider text-emerald-400 mb-1.5">
-                        {settings.officerMode
-                          ? 'Mode Petugas Aktif · Aktivasi Bilik'
-                          : 'Bilik Suara Terbuka · Verifikasi Identitas'}
+                    <div className="mb-6 flex items-start justify-between gap-3">
+                      <div>
+                        <div className="text-xs font-semibold uppercase tracking-wider text-emerald-400 mb-1.5">
+                          {settings.officerMode
+                            ? 'Mode Petugas Aktif · Aktivasi Bilik'
+                            : 'Bilik Suara Terbuka · Verifikasi Identitas'}
+                        </div>
+                        <h1 className="text-2xl sm:text-3xl font-bold text-white leading-tight">
+                          {settings.officerMode
+                            ? 'Aktifkan Sesi Pemilih'
+                            : 'Masukkan Nomor Identitas'}
+                        </h1>
+                        <p className="text-sm text-slate-300 mt-2 leading-relaxed">
+                          Siswa: NISN. Guru &amp; tenaga kependidikan: Nomor Pemilih (misal 001), NIP, atau NIK.
+                        </p>
                       </div>
-                      <h1 className="text-2xl sm:text-3xl font-bold text-white leading-tight">
-                        {settings.officerMode
-                          ? 'Aktifkan Sesi Pemilih'
-                          : 'Masukkan NISN atau NIP/NIK'}
-                      </h1>
-                      <p className="text-sm text-slate-300 mt-2 leading-relaxed">
-                        {settings.officerMode
-                          ? 'Petugas memasukkan NISN (siswa) atau NIP/NIK (guru & karyawan), lalu menyerahkan perangkat kepada pemilih.'
-                          : 'Ketik NISN (untuk siswa) atau NIP/NIK (untuk guru & karyawan) Anda. Tidak memerlukan PIN.'}
-                      </p>
+
+                      <button
+                        type="button"
+                        onClick={() => setCameraOpen((prev) => !prev)}
+                        className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-bold transition-colors cursor-pointer shrink-0 ${
+                          cameraOpen
+                            ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                            : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                        }`}
+                      >
+                        {cameraOpen ? (
+                          <>
+                            <CameraOff className="w-4 h-4" />
+                            <span>Tutup Kamera</span>
+                          </>
+                        ) : (
+                          <>
+                            <Camera className="w-4 h-4" />
+                            <span>Scan QR</span>
+                          </>
+                        )}
+                      </button>
                     </div>
 
                     <form onSubmit={handleLookupVoter} className="space-y-4">
@@ -508,9 +705,10 @@ export const BoothView: React.FC<BoothViewProps> = ({
                           htmlFor="voter-id-input"
                           className="block text-sm font-semibold text-slate-200 mb-2"
                         >
-                          Nomor Identitas (NISN / NIP / NIK)
+                          NISN / Nomor Pemilih / NIP / NIK
                         </label>
                         <input
+                          ref={inputRef}
                           id="voter-id-input"
                           type="text"
                           inputMode="text"
@@ -521,10 +719,62 @@ export const BoothView: React.FC<BoothViewProps> = ({
                             setInputNumber(e.target.value);
                             if (lookupError) setLookupError(null);
                           }}
-                          placeholder="Contoh: 0091234501"
+                          placeholder="Contoh: 0091234501 atau 001"
                           className="w-full min-h-[56px] px-4 rounded-xl bg-[#0f172a] border border-slate-600 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/30 text-white font-mono-num text-lg placeholder:text-slate-500 outline-none transition-all"
                         />
                       </div>
+
+                      {cameraOpen && (
+                        <div className="rounded-xl bg-[#0f172a] border border-slate-700 p-3 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
+                              <QrCode className="w-4 h-4" />
+                              {cameraStatus === 'starting'
+                                ? 'Menyiapkan kamera...'
+                                : cameraStatus === 'active'
+                                ? 'Arahkan QR Undangan ke Kotak'
+                                : 'Kamera Tidak Aktif'}
+                            </span>
+
+                            {cameras.length > 1 && (
+                              <select
+                                value={selectedCameraId}
+                                onChange={(e) => setSelectedCameraId(e.target.value)}
+                                aria-label="Pilih kamera scanner bilik"
+                                className="px-2.5 py-1 rounded-lg bg-[#1e293b] border border-slate-700 text-xs text-slate-200 outline-none"
+                              >
+                                {cameras.map((cam, idx) => (
+                                  <option key={cam.id} value={cam.id}>
+                                    {cam.label || `Kamera ${idx + 1}`}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                          </div>
+
+                          {cameraError ? (
+                            <div className="rounded-lg bg-rose-500/10 border border-rose-500/40 p-3 text-xs text-rose-200 flex items-center justify-between gap-2">
+                              <span>{cameraError}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCameraOpen(false);
+                                  window.setTimeout(() => setCameraOpen(true), 120);
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 text-white font-bold cursor-pointer shrink-0"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                                <span>Ulangi</span>
+                              </button>
+                            </div>
+                          ) : (
+                            <div
+                              id={BOOTH_QR_READER_ID}
+                              className="w-full max-w-sm mx-auto overflow-hidden rounded-lg bg-black min-h-[210px]"
+                            />
+                          )}
+                        </div>
+                      )}
 
                       {lookupError && (
                         <div className="rounded-xl bg-rose-500/10 border border-rose-500/40 p-4 text-sm text-rose-200 flex items-start gap-3">
@@ -587,25 +837,40 @@ export const BoothView: React.FC<BoothViewProps> = ({
                   Apakah data berikut benar milik Anda?
                 </h1>
 
-                <div className="rounded-xl bg-[#0f172a] border border-slate-700/80 p-5 space-y-3 mb-6">
+                <div className="rounded-xl bg-[#0f172a] border border-slate-700/80 p-5 space-y-4 mb-6">
+                  {activeVoter.category !== 'siswa' && activeVoter.nomorPemilih && (
+                    <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+                      <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                        Nomor Pemilih
+                      </span>
+                      <span className="font-mono-num text-3xl font-extrabold text-emerald-400 tracking-wide">
+                        {activeVoter.nomorPemilih}
+                      </span>
+                    </div>
+                  )}
+
                   <div>
                     <div className="text-xs text-slate-400">Nama Lengkap</div>
-                    <div className="text-xl font-bold text-white mt-0.5">
+                    <div className="text-2xl font-bold text-white mt-0.5">
                       {activeVoter.name}
                     </div>
                   </div>
+
                   <div className="grid grid-cols-2 gap-4 pt-3 border-t border-slate-800">
                     <div>
-                      <div className="text-xs text-slate-400">NISN / NIP / NIK</div>
+                      <div className="text-xs text-slate-400">
+                        {activeVoter.category === 'siswa' ? 'NISN' : 'NIP / NIK'}
+                      </div>
                       <div className="font-mono-num text-sm font-semibold text-slate-200 mt-0.5">
-                        {activeVoter.voterNumber}
+                        {getDisplayNipNik(activeVoter) || '—'}
                       </div>
                     </div>
                     <div>
-                      <div className="text-xs text-slate-400">Kelas / Jabatan</div>
+                      <div className="text-xs text-slate-400">
+                        {activeVoter.category === 'siswa' ? 'Kelas' : 'Jabatan / Kelompok'}
+                      </div>
                       <div className="text-sm font-semibold text-slate-200 mt-0.5">
-                        {activeVoter.classOrRole} ·{' '}
-                        <span className="capitalize">{activeVoter.category}</span>
+                        {activeVoter.classOrRole} · {getCategoryLabel(activeVoter.category)}
                       </div>
                     </div>
                   </div>
@@ -647,7 +912,13 @@ export const BoothView: React.FC<BoothViewProps> = ({
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-[#1e293b] border border-slate-700/80 rounded-2xl p-4">
                 <div>
                   <div className="text-xs text-slate-400">
-                    Pemilih aktif: <span className="text-slate-200 font-semibold">{activeVoter.name}</span> ({activeVoter.classOrRole})
+                    Pemilih aktif:{' '}
+                    {activeVoter.category !== 'siswa' && activeVoter.nomorPemilih && (
+                      <span className="font-mono-num font-bold text-emerald-400 mr-1.5">
+                        [{activeVoter.nomorPemilih}]
+                      </span>
+                    )}
+                    <span className="text-slate-200 font-semibold">{activeVoter.name}</span> ({activeVoter.classOrRole})
                   </div>
                   <h1 className="text-xl sm:text-2xl font-bold text-white mt-0.5">
                     {ORG_CONFIG[activeOrg].emoji} Surat Suara {ORG_CONFIG[activeOrg].fullName}
@@ -697,7 +968,6 @@ export const BoothView: React.FC<BoothViewProps> = ({
                           : 'border-slate-700/80 hover:border-slate-500'
                       }`}
                     >
-                      {/* Foto 3:4 & Satu Badge Nomor Urut di Pojok */}
                       <div className="relative mb-4">
                         <DriveImage
                           url={cand.photoUrl}
@@ -718,7 +988,6 @@ export const BoothView: React.FC<BoothViewProps> = ({
                         )}
                       </div>
 
-                      {/* Nama Ketua & Wakil */}
                       <div className="mb-4 pb-4 border-b border-slate-700/70">
                         <div className="text-xs text-slate-400">Ketua &amp; Wakil Ketua</div>
                         <h2 className="text-lg font-bold text-white leading-snug mt-0.5">
@@ -729,7 +998,6 @@ export const BoothView: React.FC<BoothViewProps> = ({
                         </div>
                       </div>
 
-                      {/* Visi & Misi Langsung Tampil (teks minimal 14-15px, jarak lega) */}
                       <div className="flex-1 space-y-4 mb-6">
                         <div>
                           <div className="text-xs font-bold tracking-wider uppercase text-slate-400 mb-1">
@@ -752,7 +1020,6 @@ export const BoothView: React.FC<BoothViewProps> = ({
                         </div>
                       </div>
 
-                      {/* Tombol Pilih menempel sejajar di bagian bawah kartu */}
                       <div className="mt-auto">
                         <button
                           type="button"
@@ -778,7 +1045,6 @@ export const BoothView: React.FC<BoothViewProps> = ({
                 })}
               </div>
 
-              {/* Navigasi Bawah Bilik */}
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-2">
                 <button
                   type="button"

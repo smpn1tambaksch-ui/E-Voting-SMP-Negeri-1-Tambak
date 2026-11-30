@@ -69,7 +69,9 @@ service cloud.firestore {
         data.keys().hasOnly([
           'schoolName', 'schoolLogoUrl', 'isElectionOpen',
           'voteTimeoutSeconds', 'resetAfterSubmitSeconds',
-          'officerMode', 'showPublicResults', 'announcement', 'updatedAt'
+          'officerMode', 'showPublicResults', 'announcement',
+          'requireAttendanceBeforeVote', 'attendanceResultSeconds', 'attendanceSoundEnabled',
+          'lastNomorPemilih', 'updatedAt'
         ]) &&
         data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 120 &&
         data.schoolLogoUrl is string && data.schoolLogoUrl.size() <= 500 &&
@@ -79,6 +81,10 @@ service cloud.firestore {
         data.officerMode is bool &&
         data.showPublicResults is bool &&
         data.announcement is string && data.announcement.size() <= 300 &&
+        (!('requireAttendanceBeforeVote' in data) || data.requireAttendanceBeforeVote is bool) &&
+        (!('attendanceResultSeconds' in data) || (data.attendanceResultSeconds is int && data.attendanceResultSeconds >= 2 && data.attendanceResultSeconds <= 30)) &&
+        (!('attendanceSoundEnabled' in data) || data.attendanceSoundEnabled is bool) &&
+        (!('lastNomorPemilih' in data) || (data.lastNomorPemilih is int && data.lastNomorPemilih >= 0 && data.lastNomorPemilih <= 999999)) &&
         data.updatedAt == request.time;
     }
 
@@ -109,6 +115,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'voterNumber', 'name', 'classOrRole', 'category',
+          'nomorPemilih', 'nipNik', 'jabatanKelompok',
           'hasVoted', 'votedAt', 'createdAt', 'updatedAt'
         ]) &&
         data.voterNumber is string && data.voterNumber.size() >= 1 && data.voterNumber.size() <= 40 &&
@@ -117,6 +124,9 @@ service cloud.firestore {
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
         data.classOrRole is string && data.classOrRole.size() >= 1 && data.classOrRole.size() <= 80 &&
         data.category in ['siswa', 'guru', 'karyawan'] &&
+        (!('nomorPemilih' in data) || (data.nomorPemilih is string && data.nomorPemilih.size() <= 20)) &&
+        (!('nipNik' in data) || (data.nipNik is string && data.nipNik.size() <= 40)) &&
+        (!('jabatanKelompok' in data) || (data.jabatanKelompok is string && data.jabatanKelompok.size() <= 60)) &&
         data.hasVoted is bool &&
         (data.votedAt == null || data.votedAt is timestamp) &&
         data.createdAt is timestamp &&
@@ -153,6 +163,59 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidAttendance(data, voterId) {
+      return data.keys().hasAll([
+          'voterNumber', 'name', 'classOrRole', 'category',
+          'checkedInAt', 'checkedInBy', 'method'
+        ]) &&
+        data.keys().hasOnly([
+          'voterNumber', 'name', 'classOrRole', 'category',
+          'checkedInAt', 'checkedInBy', 'method'
+        ]) &&
+        data.voterNumber is string && data.voterNumber.size() >= 1 && data.voterNumber.size() <= 40 &&
+        data.voterNumber == voterId &&
+        isValidId(data.voterNumber) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.classOrRole is string && data.classOrRole.size() >= 1 && data.classOrRole.size() <= 80 &&
+        data.category in ['siswa', 'guru', 'karyawan'] &&
+        data.checkedInAt is timestamp &&
+        data.checkedInBy is string && data.checkedInBy.size() >= 1 && data.checkedInBy.size() <= 128 &&
+        data.method in ['manual', 'qr'];
+    }
+
+    function isValidVoterLookup(data) {
+      return data.keys().hasAll(['voterId', 'updatedAt']) &&
+        data.keys().hasOnly(['voterId', 'updatedAt']) &&
+        isValidId(data.voterId) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'action', 'adminUid', 'adminName', 'adminEmail',
+          'scopeSummary', 'deletedCount', 'failedCount',
+          'attendanceDeletedCount', 'electionOpenAtDelete',
+          'backupDownloaded', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'action', 'adminUid', 'adminName', 'adminEmail',
+          'scopeSummary', 'deletedCount', 'failedCount',
+          'attendanceDeletedCount', 'electionOpenAtDelete',
+          'backupDownloaded', 'createdAt'
+        ]) &&
+        data.action in ['bulk_delete_voters', 'delete_voter'] &&
+        data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+        data.adminName is string && data.adminName.size() >= 1 && data.adminName.size() <= 120 &&
+        data.adminEmail is string && data.adminEmail.size() >= 3 && data.adminEmail.size() <= 160 &&
+        data.scopeSummary is string && data.scopeSummary.size() >= 1 && data.scopeSummary.size() <= 300 &&
+        data.deletedCount is int && data.deletedCount >= 0 && data.deletedCount <= 100000 &&
+        data.failedCount is int && data.failedCount >= 0 && data.failedCount <= 100000 &&
+        data.attendanceDeletedCount is int && data.attendanceDeletedCount >= 0 && data.attendanceDeletedCount <= 100000 &&
+        data.electionOpenAtDelete is bool &&
+        data.backupDownloaded is bool &&
+        data.createdAt is timestamp;
+    }
+
     // === Collection Rules ===
     match /settings/{settingId} {
       allow get: if isValidId(settingId) && settingId == 'election';
@@ -180,12 +243,15 @@ service cloud.firestore {
         incoming().createdAt == request.time && incoming().updatedAt == request.time &&
         incoming().hasVoted == false && incoming().votedAt == null;
       allow update: if isValidId(voterId) && isValidVoter(incoming(), voterId) && (
-        // Action 1: Panitia/Admin mengubah data pemilih atau mereset data uji coba
+        // Action 1: Panitia/Admin mengubah data pemilih, nomor pemilih, atau mereset data uji coba
         (isAdmin() &&
           incoming().voterNumber == existing().voterNumber &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'classOrRole', 'category', 'hasVoted', 'votedAt', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'classOrRole', 'category', 'nomorPemilih', 'nipNik', 'jabatanKelompok',
+            'hasVoted', 'votedAt', 'updatedAt'
+          ])
         ) ||
         // Action 2: Bilik suara menandai sudah memilih (kunci terminal: false -> true)
         (isElectionOpen() &&
@@ -201,7 +267,7 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['hasVoted', 'votedAt', 'updatedAt'])
         )
       );
-      allow delete: if isAdmin() && isValidId(voterId);
+      allow delete: if isSuperAdmin() && isValidId(voterId);
     }
 
     match /votes/{voteId} {
@@ -240,6 +306,50 @@ service cloud.firestore {
         incoming().email == existing().email &&
         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'active', 'updatedAt']);
       allow delete: if isSuperAdmin() && isValidId(panitiaId) && panitiaId != request.auth.uid;
+    }
+
+    match /attendance/{voterId} {
+      // Bilik suara (publik) boleh get 1 dokumen kehadiran berdasarkan ID, tetapi dilarang list
+      allow get: if isValidId(voterId);
+      allow list: if isAdmin() && resource.data.category in ['siswa', 'guru', 'karyawan'];
+      allow create: if isAdmin() &&
+        isValidId(voterId) &&
+        isValidAttendance(incoming(), voterId) &&
+        incoming().checkedInBy == request.auth.uid &&
+        incoming().checkedInAt == request.time &&
+        exists(/databases/$(database)/documents/voters/$(voterId));
+      allow update: if isSuperAdmin() &&
+        isValidId(voterId) &&
+        isValidAttendance(incoming(), voterId) &&
+        incoming().voterNumber == existing().voterNumber &&
+        incoming().checkedInAt == existing().checkedInAt;
+      allow delete: if isSuperAdmin() && isValidId(voterId);
+    }
+
+    match /voterLookup/{lookupKey} {
+      // Bilik suara (publik) hanya boleh get 1 dokumen lookup berdasarkan ID; dilarang list
+      allow get: if isValidId(lookupKey);
+      allow list: if isAdmin() && resource.data.voterId is string && resource.data.voterId.size() >= 1;
+      allow create, update: if isAdmin() &&
+        isValidId(lookupKey) &&
+        isValidVoterLookup(incoming()) &&
+        incoming().updatedAt == request.time &&
+        (
+          exists(/databases/$(database)/documents/voters/$(incoming().voterId)) ||
+          existsAfter(/databases/$(database)/documents/voters/$(incoming().voterId))
+        );
+      allow delete: if isSuperAdmin() && isValidId(lookupKey);
+    }
+
+    match /auditLog/{logId} {
+      allow get: if isSuperAdmin() && isValidId(logId);
+      allow list: if isSuperAdmin() && resource.data.action in ['bulk_delete_voters', 'delete_voter'];
+      allow create: if isSuperAdmin() &&
+        isValidId(logId) &&
+        isValidAuditLog(incoming()) &&
+        incoming().adminUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
     }
   }
 }

@@ -12,6 +12,7 @@ import { convertDriveUrl } from '../utils/driveImage';
 interface AdminLoginViewProps {
   settings: ElectionSettings;
   authError: string | null;
+  subtitle?: string;
 }
 
 const ATTEMPTS_KEY = 'spensata_evoting_login_attempts';
@@ -29,6 +30,7 @@ const LOCK_DURATION_MS = 60 * 1000; // 1 menit
 export const AdminLoginView: React.FC<AdminLoginViewProps> = ({
   settings,
   authError,
+  subtitle = 'Login Panel Panitia E-Voting',
 }) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -220,7 +222,7 @@ export const AdminLoginView: React.FC<AdminLoginViewProps> = ({
         {/* 4. Label Kecil */}
         <div className="text-center mt-5 mb-6">
           <span className="text-xs font-bold uppercase tracking-wider text-blue-700">
-            Login Panel Panitia E-Voting
+            {subtitle}
           </span>
         </div>
 

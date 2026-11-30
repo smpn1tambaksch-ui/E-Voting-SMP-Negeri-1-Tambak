@@ -19,17 +19,21 @@ import { BoothView } from './components/BoothView';
 import { PublicResultsView } from './components/PublicResultsView';
 import { AdminLoginView } from './components/AdminLoginView';
 import { AdminDashboard } from './components/AdminDashboard';
+import { AttendanceDeskView } from './components/AttendanceDeskView';
 
 const BOOTSTRAP_ADMIN_EMAIL = 'smpn1tambak.sch@gmail.com';
 
 /**
- * Menentukan halaman aktif berdasarkan URL (/admin, #/admin, /hasil, atau /).
- * Memisahkan rute login panitia dari bilik suara pemilih sepenuhnya.
+ * Menentukan halaman aktif berdasarkan URL (/admin, /absen, /hasil, atau /).
+ * Memisahkan rute login panitia dan meja registrasi dari bilik suara pemilih sepenuhnya.
  */
 function resolveViewFromLocation(): AppView {
   const path = window.location.pathname.toLowerCase();
   const hash = window.location.hash.toLowerCase();
 
+  if (path.startsWith('/absen') || hash.startsWith('#/absen')) {
+    return 'absen';
+  }
   if (path.startsWith('/admin') || hash.startsWith('#/admin')) {
     return 'admin';
   }
@@ -52,7 +56,13 @@ function AppContent() {
 
   const navigate = useCallback((nextView: AppView) => {
     const targetPath =
-      nextView === 'admin' ? '/admin' : nextView === 'results' ? '/hasil' : '/';
+      nextView === 'admin'
+        ? '/admin'
+        : nextView === 'absen'
+        ? '/absen'
+        : nextView === 'results'
+        ? '/hasil'
+        : '/';
     if (window.location.pathname !== targetPath || window.location.hash) {
       window.history.pushState({}, '', targetPath);
     }
@@ -165,6 +175,22 @@ function AppContent() {
             officerMode: Boolean(data.officerMode),
             showPublicResults: Boolean(data.showPublicResults),
             announcement: data.announcement || '',
+            requireAttendanceBeforeVote:
+              typeof data.requireAttendanceBeforeVote === 'boolean'
+                ? data.requireAttendanceBeforeVote
+                : DEFAULT_SETTINGS.requireAttendanceBeforeVote,
+            attendanceResultSeconds:
+              typeof data.attendanceResultSeconds === 'number'
+                ? data.attendanceResultSeconds
+                : DEFAULT_SETTINGS.attendanceResultSeconds,
+            attendanceSoundEnabled:
+              typeof data.attendanceSoundEnabled === 'boolean'
+                ? data.attendanceSoundEnabled
+                : DEFAULT_SETTINGS.attendanceSoundEnabled,
+            lastNomorPemilih:
+              typeof data.lastNomorPemilih === 'number'
+                ? data.lastNomorPemilih
+                : 0,
             updatedAt: data.updatedAt,
           });
         } else {
@@ -222,6 +248,36 @@ function AppContent() {
     );
   }
 
+  // Halaman Meja Registrasi / Daftar Hadir (/absen atau #/absen) — hanya untuk panitia/admin yang login
+  if (view === 'absen') {
+    if (!authReady) {
+      return (
+        <div className="min-h-screen bg-gradient-to-br from-[#2563eb] to-[#3730a3] text-white flex items-center justify-center p-6">
+          <p className="text-sm font-medium">Memeriksa sesi autentikasi panitia...</p>
+        </div>
+      );
+    }
+
+    if (!user || !panitiaProfile) {
+      return (
+        <AdminLoginView
+          settings={settings}
+          authError={adminAuthError}
+          subtitle="Login Petugas Daftar Hadir E-Voting"
+        />
+      );
+    }
+
+    return (
+      <AttendanceDeskView
+        user={user}
+        panitiaProfile={panitiaProfile}
+        settings={settings}
+        onNavigateAdmin={() => navigate('admin')}
+      />
+    );
+  }
+
   // Halaman Panel Panitia (/admin atau #/admin) — terpisah dari halaman bilik suara pemilih
   if (view === 'admin') {
     if (!authReady) {
@@ -248,6 +304,7 @@ function AppContent() {
         settings={settings}
         candidates={candidates}
         onBackToBooth={() => navigate('booth')}
+        onOpenAttendanceDesk={() => navigate('absen')}
       />
     );
   }

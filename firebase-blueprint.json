@@ -41,6 +41,22 @@
           "maxLength": 300,
           "description": "Teks pengumuman yang tampil di dashboard admin dan bilik."
         },
+        "requireAttendanceBeforeVote": {
+          "type": "boolean",
+          "description": "Wajib tercatat hadir di meja registrasi sebelum memilih di bilik suara."
+        },
+        "attendanceResultSeconds": {
+          "type": "integer",
+          "description": "Durasi tampil kartu hasil absen dalam detik (2-30)."
+        },
+        "attendanceSoundEnabled": {
+          "type": "boolean",
+          "description": "Aktifkan efek suara notifikasi pada halaman daftar hadir."
+        },
+        "lastNomorPemilih": {
+          "type": "integer",
+          "description": "Nomor pemilih non-siswa tertinggi yang pernah diterbitkan agar nomor yang dihapus tidak dipakai ulang."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
@@ -56,6 +72,9 @@
         "officerMode",
         "showPublicResults",
         "announcement",
+        "requireAttendanceBeforeVote",
+        "attendanceResultSeconds",
+        "attendanceSoundEnabled",
         "updatedAt"
       ]
     },
@@ -152,7 +171,22 @@
         "category": {
           "type": "string",
           "enum": ["siswa", "guru", "karyawan"],
-          "description": "Kategori warga sekolah."
+          "description": "Kategori warga sekolah (karyawan ditampilkan sebagai Tenaga Kependidikan)."
+        },
+        "nomorPemilih": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "Nomor pemilih 3-4 digit berurutan khusus non-siswa (kosong untuk siswa)."
+        },
+        "nipNik": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "NIP atau NIK khusus pemilih non-siswa."
+        },
+        "jabatanKelompok": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Kelompok jabatan non-siswa (Kepala Sekolah, Guru, Tenaga Kependidikan)."
         },
         "hasVoted": {
           "type": "boolean",
@@ -267,6 +301,156 @@
         }
       },
       "required": ["email", "name", "role", "active", "createdAt", "updatedAt"]
+    },
+    "Attendance": {
+      "title": "Attendance",
+      "description": "Catatan kehadiran pemilih di meja registrasi, terpisah dari status memilih dan data suara.",
+      "type": "object",
+      "properties": {
+        "voterNumber": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Nomor pemilih (NISN/NIP/NIK) yang sekaligus menjadi ID dokumen."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Nama lengkap pemilih."
+        },
+        "classOrRole": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Kelas (siswa) atau jabatan (guru/karyawan)."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["siswa", "guru", "karyawan"],
+          "description": "Kategori warga sekolah."
+        },
+        "checkedInAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pencatatan kehadiran oleh server."
+        },
+        "checkedInBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "UID panitia atau admin yang mencatat kehadiran."
+        },
+        "method": {
+          "type": "string",
+          "enum": ["manual", "qr"],
+          "description": "Metode pencatatan kehadiran (input manual atau scan QR)."
+        }
+      },
+      "required": [
+        "voterNumber",
+        "name",
+        "classOrRole",
+        "category",
+        "checkedInAt",
+        "checkedInBy",
+        "method"
+      ]
+    },
+    "VoterLookup": {
+      "title": "VoterLookup",
+      "description": "Indeks pencarian cepat berdasarkan ID (NISN, NIP, NIK, atau Nomor Pemilih) yang menunjuk ke ID kanonik pemilih.",
+      "type": "object",
+      "properties": {
+        "voterId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "ID dokumen kanonik pemilih di koleksi voters."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan indeks pencarian."
+        }
+      },
+      "required": ["voterId", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Catatan audit penghapusan data pemilih oleh admin.",
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["bulk_delete_voters", "delete_voter"],
+          "description": "Jenis tindakan penghapusan data pemilih."
+        },
+        "adminUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "UID admin yang melakukan penghapusan."
+        },
+        "adminName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Nama admin pelaku penghapusan."
+        },
+        "adminEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Email admin pelaku penghapusan."
+        },
+        "scopeSummary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "Ringkasan cakupan pemilih yang dihapus."
+        },
+        "deletedCount": {
+          "type": "integer",
+          "description": "Jumlah pemilih yang berhasil dihapus."
+        },
+        "failedCount": {
+          "type": "integer",
+          "description": "Jumlah pemilih yang gagal dihapus."
+        },
+        "attendanceDeletedCount": {
+          "type": "integer",
+          "description": "Jumlah catatan kehadiran yang ikut terhapus."
+        },
+        "electionOpenAtDelete": {
+          "type": "boolean",
+          "description": "Status apakah pemilihan sedang dibuka saat penghapusan dilakukan."
+        },
+        "backupDownloaded": {
+          "type": "boolean",
+          "description": "Apakah backup CSV diunduh sebelum penghapusan."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pencatatan log audit di server."
+        }
+      },
+      "required": [
+        "action",
+        "adminUid",
+        "adminName",
+        "adminEmail",
+        "scopeSummary",
+        "deletedCount",
+        "failedCount",
+        "attendanceDeletedCount",
+        "electionOpenAtDelete",
+        "backupDownloaded",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -280,7 +464,7 @@
     },
     "/voters/{voterId}": {
       "schema": { "$ref": "#/entities/Voter" },
-      "description": "Koleksi pemilih dengan document ID berupa NISN/NIP/NIK untuk mencegah duplikat dan memverifikasi status memilih."
+      "description": "Koleksi pemilih dengan document ID kanonik (NISN untuk siswa, NIP/NIK/ID kanonik untuk non-siswa)."
     },
     "/votes/{voteId}": {
       "schema": { "$ref": "#/entities/VoteBallot" },
@@ -289,6 +473,18 @@
     "/panitia/{panitiaId}": {
       "schema": { "$ref": "#/entities/PanitiaUser" },
       "description": "Koleksi akun panitia/admin dan perannya."
+    },
+    "/attendance/{voterId}": {
+      "schema": { "$ref": "#/entities/Attendance" },
+      "description": "Koleksi daftar hadir pemilih di meja registrasi (ID dokumen = ID kanonik pemilih)."
+    },
+    "/voterLookup/{lookupKey}": {
+      "schema": { "$ref": "#/entities/VoterLookup" },
+      "description": "Koleksi lookup publik (hanya get by ID) untuk memetakan NISN, NIP, NIK, dan Nomor Pemilih ke ID kanonik."
+    },
+    "/auditLog/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Catatan audit penghapusan data pemilih oleh admin (hanya baca & tambah oleh admin)."
     }
   }
 }

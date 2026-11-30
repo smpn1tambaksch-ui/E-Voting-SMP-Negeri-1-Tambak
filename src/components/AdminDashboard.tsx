@@ -2,33 +2,38 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { User, signOut } from 'firebase/auth';
 import { collection, doc, onSnapshot, query, serverTimestamp, setDoc, where } from 'firebase/firestore';
 import {
+  Briefcase,
   ChevronLeft,
   ChevronRight,
+  ClipboardCheck,
   GraduationCap,
   LogOut,
   Menu,
   Monitor,
   Power,
   UserCheck,
-  UserX,
   Users,
-  Briefcase,
+  UserX,
   X,
 } from 'lucide-react';
 import { resetDummyData } from '../data/seedData';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import {
   AdminMenuTab,
+  AttendanceRecord,
   Candidate,
   ElectionSettings,
   PanitiaUser,
   VoteBallot,
   Voter,
 } from '../types';
+import { mapVoterDoc, syncMissingVoterLookups } from '../utils/voterLookup';
 import { AnimatedNumber } from './AnimatedNumber';
 import { DriveImage } from './DriveImage';
+import { AdminAttendanceSection } from './admin/AdminAttendanceSection';
 import { AdminCandidatesSection } from './admin/AdminCandidatesSection';
 import { AdminPanitiaSection } from './admin/AdminPanitiaSection';
+import { AdminQrInvitationSection } from './admin/AdminQrInvitationSection';
 import { AdminQuickCountSection } from './admin/AdminQuickCountSection';
 import { AdminSettingsSection } from './admin/AdminSettingsSection';
 import { AdminVotersSection } from './admin/AdminVotersSection';
@@ -39,6 +44,7 @@ interface AdminDashboardProps {
   settings: ElectionSettings;
   candidates: Candidate[];
   onBackToBooth: () => void;
+  onOpenAttendanceDesk: () => void;
 }
 
 const MENU_ITEMS: Array<{
@@ -49,17 +55,19 @@ const MENU_ITEMS: Array<{
 }> = [
   { id: 'beranda', label: 'Beranda', emoji: '🏠' },
   { id: 'quick-count', label: 'Quick Count', emoji: '📊' },
+  { id: 'daftar-hadir', label: 'Daftar Hadir', emoji: '📝' },
   { id: 'belum-memilih', label: 'Belum Memilih', emoji: '📋' },
   { id: 'paslon', label: 'Paslon', emoji: '🧑‍🎓' },
   { id: 'pemilih', label: 'Data Pemilih', emoji: '👥' },
+  { id: 'qr-undangan', label: 'QR Undangan', emoji: '🎫' },
   { id: 'kelola-panitia', label: 'Kelola Akun Panitia', emoji: '🛡️', adminOnly: true },
   { id: 'pengaturan', label: 'Pengaturan', emoji: '⚙️' },
 ];
 
 /**
- * Dashboard Panitia/Admin bergaya gelap modern (tema SPECTRA).
- * Menampilkan Quick Count realtime, progres partisipasi, daftar belum memilih,
- * manajemen paslon, impor CSV pemilih, kelola akun panitia, dan kontrol buka/tutup pemilihan.
+ * Dashboard Panitia/Admin bergaya gelap modern.
+ * Menampilkan Quick Count realtime, daftar hadir, QR undangan, manajemen Nomor Pemilih non-siswa,
+ * impor CSV pemilih, dan kontrol buka/tutup pemilihan.
  */
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   user,
@@ -67,6 +75,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   settings,
   candidates,
   onBackToBooth,
+  onOpenAttendanceDesk,
 }) => {
   const [activeTab, setActiveTab] = useState<AdminMenuTab>('beranda');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -74,9 +83,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const [voters, setVoters] = useState<Voter[]>([]);
   const [votes, setVotes] = useState<VoteBallot[]>([]);
+  const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
   const [togglingElection, setTogglingElection] = useState(false);
   const [now, setNow] = useState(() => new Date());
   const autoSeededRef = useRef(false);
+  const lastLookupSyncSigRef = useRef('');
 
   const visibleMenuItems = useMemo(() => {
     return MENU_ITEMS.filter(
@@ -90,7 +101,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return () => window.clearInterval(timer);
   }, []);
 
-  // Realtime listener koleksi pemilih & suara (hanya berjalan saat admin login)
+  // Realtime listener koleksi pemilih, suara, & daftar hadir
   useEffect(() => {
     const votersQuery = query(
       collection(db, 'voters'),
@@ -99,17 +110,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const unsubVoters = onSnapshot(
       votersQuery,
       (snap) => {
-        const list: Voter[] = snap.docs.map((d) => ({
-          id: d.id,
-          voterNumber: d.data().voterNumber,
-          name: d.data().name,
-          classOrRole: d.data().classOrRole,
-          category: d.data().category,
-          hasVoted: Boolean(d.data().hasVoted),
-          votedAt: d.data().votedAt ?? null,
-          createdAt: d.data().createdAt,
-          updatedAt: d.data().updatedAt,
-        }));
+        const list: Voter[] = snap.docs.map((d) => mapVoterDoc(d.id, d.data()));
         setVoters(list);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'voters')
@@ -134,11 +135,48 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       (err) => handleFirestoreError(err, OperationType.LIST, 'votes')
     );
 
+    const attendanceQuery = query(
+      collection(db, 'attendance'),
+      where('category', 'in', ['siswa', 'guru', 'karyawan'])
+    );
+    const unsubAttendance = onSnapshot(
+      attendanceQuery,
+      (snap) => {
+        const list: AttendanceRecord[] = snap.docs.map((d) => ({
+          id: d.id,
+          voterNumber: d.data().voterNumber,
+          name: d.data().name,
+          classOrRole: d.data().classOrRole,
+          category: d.data().category,
+          checkedInAt: d.data().checkedInAt,
+          checkedInBy: d.data().checkedInBy,
+          method: d.data().method,
+        }));
+        setAttendance(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'attendance')
+    );
+
     return () => {
       unsubVoters();
       unsubVotes();
+      unsubAttendance();
     };
   }, []);
+
+  // Pastikan indeks pencarian voterLookup selalu sinkron untuk seluruh data pemilih
+  useEffect(() => {
+    if (voters.length === 0) return;
+    const signature = voters
+      .map((v) => `${v.id}:${v.nomorPemilih || ''}:${v.nipNik || ''}`)
+      .join('|');
+    if (signature === lastLookupSyncSigRef.current) return;
+    lastLookupSyncSigRef.current = signature;
+
+    void syncMissingVoterLookups(voters).catch((err) => {
+      console.warn('Sinkronisasi indeks voterLookup tertunda:', err);
+    });
+  }, [voters]);
 
   // Inisialisasi otomatis data uji coba jika database masih benar-benar kosong
   useEffect(() => {
@@ -158,13 +196,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const total = voters.length;
     const voted = voters.filter((v) => v.hasVoted).length;
     const notVoted = total - voted;
+    const checkedIn = attendance.length;
     const students = voters.filter((v) => v.category === 'siswa').length;
     const staff = voters.filter(
       (v) => v.category === 'guru' || v.category === 'karyawan'
     ).length;
 
-    return { total, voted, notVoted, students, staff };
-  }, [voters]);
+    return { total, voted, notVoted, checkedIn, students, staff };
+  }, [voters, attendance]);
 
   const handleToggleElection = async () => {
     setTogglingElection(true);
@@ -178,6 +217,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         officerMode: settings.officerMode,
         showPublicResults: settings.showPublicResults,
         announcement: settings.announcement,
+        requireAttendanceBeforeVote: settings.requireAttendanceBeforeVote,
+        attendanceResultSeconds: settings.attendanceResultSeconds,
+        attendanceSoundEnabled: settings.attendanceSoundEnabled,
+        lastNomorPemilih:
+          typeof settings.lastNomorPemilih === 'number' ? settings.lastNomorPemilih : 0,
         updatedAt: serverTimestamp(),
       });
     } catch (err) {
@@ -300,6 +344,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           <button
             type="button"
+            onClick={onOpenAttendanceDesk}
+            title="Buka Meja Registrasi Daftar Hadir (/absen)"
+            className={`w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-blue-600/15 hover:bg-blue-600/25 border border-blue-500/30 text-blue-300 text-xs font-bold transition-colors cursor-pointer ${
+              collapsed ? 'justify-center px-2' : ''
+            }`}
+          >
+            <ClipboardCheck className="w-4 h-4 shrink-0" />
+            {!collapsed && <span>Meja Registrasi (/absen)</span>}
+          </button>
+
+          <button
+            type="button"
             onClick={onBackToBooth}
             title="Buka Tampilan Bilik Suara"
             className={`w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-emerald-600/15 hover:bg-emerald-600/25 border border-emerald-500/30 text-emerald-300 text-xs font-bold transition-colors cursor-pointer ${
@@ -327,10 +383,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-[#0f172a] text-slate-100 flex">
+    <div className="min-h-screen bg-[#0f172a] text-slate-100 flex print:block print:bg-white print:text-slate-900">
       {/* Sidebar Desktop Tetap */}
       <aside
-        className={`hidden lg:block sticky top-0 h-screen shrink-0 transition-all duration-200 ${
+        className={`hidden lg:block sticky top-0 h-screen shrink-0 transition-all duration-200 print:hidden ${
           sidebarCollapsed ? 'w-[76px]' : 'w-[260px]'
         }`}
       >
@@ -339,7 +395,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* Drawer Sidebar Mobile */}
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
+        <div className="fixed inset-0 z-50 lg:hidden flex print:hidden">
           <div
             className="fixed inset-0 bg-black/70 backdrop-blur-sm"
             onClick={() => setMobileMenuOpen(false)}
@@ -353,7 +409,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* Area Konten Utama */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Top Bar Mobile */}
-        <div className="lg:hidden flex items-center justify-between px-4 py-3 bg-[#1e293b] border-b border-slate-800 sticky top-0 z-30">
+        <div className="lg:hidden flex items-center justify-between px-4 py-3 bg-[#1e293b] border-b border-slate-800 sticky top-0 z-30 print:hidden">
           <button
             type="button"
             onClick={() => setMobileMenuOpen(true)}
@@ -374,9 +430,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </button>
         </div>
 
-        <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 space-y-6">
+        <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 space-y-6 print:max-w-none print:p-0 print:space-y-0">
           {/* Banner Hero Gradasi Hijau */}
-          <section className="rounded-2xl bg-gradient-to-r from-[#16a34a] to-[#0d9488] p-6 sm:p-7 shadow-xl flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+          <section className="rounded-2xl bg-gradient-to-r from-[#16a34a] to-[#0d9488] p-6 sm:p-7 shadow-xl flex flex-col lg:flex-row lg:items-center justify-between gap-6 print:hidden">
             <div>
               <h1 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
                 Pemilihan Ketua &amp; Wakil
@@ -387,7 +443,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-3 sm:gap-4">
-              {/* Jam Realtime Kartu Kaca Transparan (Glassmorphism) */}
               <div className="bg-white/10 backdrop-blur-md border border-white/20 rounded-xl px-4 py-2.5 text-white">
                 <div className="font-mono-num text-xl font-extrabold leading-none">
                   {formattedTime}
@@ -395,7 +450,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="text-[11px] text-emerald-50/85 mt-1">{formattedDate}</div>
               </div>
 
-              {/* Pill Status Pemilihan & Tombol Buka/Tutup Pemilihan */}
               <div className="flex items-center gap-2.5 bg-black/20 backdrop-blur-md border border-white/15 rounded-xl p-2">
                 <span
                   className={`px-3 py-1.5 rounded-lg text-xs font-extrabold uppercase tracking-wider ${
@@ -426,9 +480,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           </section>
 
-          {/* Bar Pengumuman (latar merah muda terang, teks merah tebal, ikon di kiri) */}
+          {/* Bar Pengumuman */}
           {settings.announcement.trim() !== '' && (
-            <div className="rounded-xl bg-rose-100 border border-rose-200 px-4 py-3 flex items-center gap-3 text-rose-700 text-sm font-bold shadow-sm">
+            <div className="rounded-xl bg-rose-100 border border-rose-200 px-4 py-3 flex items-center gap-3 text-rose-700 text-sm font-bold shadow-sm print:hidden">
               <span className="text-lg shrink-0" aria-hidden="true">
                 📢
               </span>
@@ -436,10 +490,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           )}
 
-          {/* 5 Kartu Statistik (tampil pada Beranda) */}
+          {/* 6 Kartu Statistik */}
           {activeTab === 'beranda' && (
-            <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-              {/* 1. Total Pemilih (Indigo) */}
+            <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
               <div className="rounded-2xl bg-gradient-to-br from-indigo-950/90 to-[#1e293b] border border-indigo-500/30 p-5 shadow-lg hover:border-indigo-400/50 transition-all">
                 <div className="flex items-center justify-between mb-3">
                   <span className="text-[11px] font-bold uppercase tracking-wider text-indigo-300">
@@ -452,7 +505,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </div>
 
-              {/* 2. Sudah Memilih (Hijau) */}
+              <div className="rounded-2xl bg-gradient-to-br from-teal-950/90 to-[#1e293b] border border-teal-500/30 p-5 shadow-lg hover:border-teal-400/50 transition-all">
+                <div className="flex items-center justify-between mb-3">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-teal-300">
+                    Hadir
+                  </span>
+                  <ClipboardCheck className="w-5 h-5 text-teal-400" />
+                </div>
+                <div className="text-3xl font-extrabold text-white">
+                  <AnimatedNumber value={stats.checkedIn} />
+                </div>
+              </div>
+
               <div className="rounded-2xl bg-gradient-to-br from-emerald-950/90 to-[#1e293b] border border-emerald-500/30 p-5 shadow-lg hover:border-emerald-400/50 transition-all">
                 <div className="flex items-center justify-between mb-3">
                   <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
@@ -465,7 +529,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </div>
 
-              {/* 3. Belum Memilih (Oranye) */}
               <div className="rounded-2xl bg-gradient-to-br from-orange-950/90 to-[#1e293b] border border-orange-500/30 p-5 shadow-lg hover:border-orange-400/50 transition-all">
                 <div className="flex items-center justify-between mb-3">
                   <span className="text-[11px] font-bold uppercase tracking-wider text-orange-300">
@@ -478,7 +541,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </div>
 
-              {/* 4. Siswa (Biru) */}
               <div className="rounded-2xl bg-gradient-to-br from-blue-950/90 to-[#1e293b] border border-blue-500/30 p-5 shadow-lg hover:border-blue-400/50 transition-all">
                 <div className="flex items-center justify-between mb-3">
                   <span className="text-[11px] font-bold uppercase tracking-wider text-blue-300">
@@ -491,11 +553,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </div>
 
-              {/* 5. Guru & Karyawan (Ungu) */}
               <div className="rounded-2xl bg-gradient-to-br from-purple-950/90 to-[#1e293b] border border-purple-500/30 p-5 shadow-lg hover:border-purple-400/50 transition-all">
                 <div className="flex items-center justify-between mb-3">
                   <span className="text-[11px] font-bold uppercase tracking-wider text-purple-300">
-                    Guru &amp; Karyawan
+                    Guru &amp; Tendik
                   </span>
                   <Briefcase className="w-5 h-5 text-purple-400" />
                 </div>
@@ -525,8 +586,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             />
           )}
 
+          {activeTab === 'daftar-hadir' && (
+            <AdminAttendanceSection
+              voters={voters}
+              attendance={attendance}
+              schoolName={settings.schoolName}
+              currentUserId={user.uid}
+              isSuperAdmin={panitiaProfile.role === 'admin'}
+            />
+          )}
+
           {activeTab === 'belum-memilih' && (
-            <AdminVotersSection voters={voters} onlyNotVoted={true} />
+            <AdminVotersSection voters={voters} onlyNotVoted={true} settings={settings} />
           )}
 
           {activeTab === 'paslon' && (
@@ -534,7 +605,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           )}
 
           {activeTab === 'pemilih' && (
-            <AdminVotersSection voters={voters} onlyNotVoted={false} />
+            <AdminVotersSection
+              voters={voters}
+              onlyNotVoted={false}
+              attendance={attendance}
+              settings={settings}
+              isSuperAdmin={panitiaProfile.role === 'admin'}
+              currentUser={user}
+              panitiaProfile={panitiaProfile}
+            />
+          )}
+
+          {activeTab === 'qr-undangan' && (
+            <AdminQrInvitationSection
+              voters={voters}
+              schoolName={settings.schoolName}
+            />
           )}
 
           {activeTab === 'kelola-panitia' && panitiaProfile.role === 'admin' && (
@@ -542,7 +628,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           )}
 
           {activeTab === 'pengaturan' && (
-            <AdminSettingsSection settings={settings} />
+            <AdminSettingsSection
+              settings={settings}
+              isSuperAdmin={panitiaProfile.role === 'admin'}
+            />
           )}
         </main>
       </div>
