@@ -3,6 +3,7 @@ import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import { ArrowLeft, Crown, Lock } from 'lucide-react';
 import { db } from '../firebase';
 import { Candidate, ElectionSettings, Organization, VoteBallot } from '../types';
+import { normalizeVoteTpsId } from '../utils/tpsUtils';
 import { AnimatedNumber } from './AnimatedNumber';
 import { DriveImage } from './DriveImage';
 
@@ -87,7 +88,8 @@ export const PublicResultsView: React.FC<PublicResultsViewProps> = ({
               osisCandidateId: String(data.osisCandidateId || ''),
               pramukaCandidateId: String(data.pramukaCandidateId || ''),
               pmrCandidateId: String(data.pmrCandidateId || ''),
-              createdAt: data.createdAt,
+              tpsId: normalizeVoteTpsId(data.tpsId),
+              voteDate: typeof data.voteDate === 'string' ? data.voteDate : '',
             });
           } catch (docErr) {
             console.warn(`Melewati dokumen suara ${d.id} yang tidak valid:`, docErr);

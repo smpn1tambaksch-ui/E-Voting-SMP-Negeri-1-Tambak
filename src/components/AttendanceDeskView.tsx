@@ -34,6 +34,14 @@ import {
   PanitiaUser,
   Voter,
 } from '../types';
+import {
+  DESK_TPS_STORAGE_KEY,
+  getEffectiveTpsList,
+  getTpsById,
+  getTpsColorMeta,
+  getTpsLabel,
+  resolveTpsIdFromQueryParam,
+} from '../utils/tpsUtils';
 import { formatTimeHHMM, timestampToMillis } from '../utils/qrUtils';
 import { playAttendanceSound } from '../utils/soundEffects';
 import {
@@ -58,15 +66,35 @@ type CheckInResultState =
       voter: Voter;
       timeText: string;
       method: AttendanceMethod;
+      tpsId: string;
+      isDifferentTps: boolean;
+      assignedTpsId: string;
     }
   | {
       status: 'already-checked-in';
       voter: Voter;
       timeText: string;
+      tpsId: string;
     }
   | {
       status: 'already-voted';
       voter: Voter;
+    }
+  | {
+      status: 'tps-mismatch-warning';
+      voter: Voter;
+      method: AttendanceMethod;
+      assignedTpsId: string;
+      assignedTpsName: string;
+      deskTpsId: string;
+      deskTpsName: string;
+    }
+  | {
+      status: 'tps-mismatch-strict';
+      voter: Voter;
+      assignedTpsId: string;
+      assignedTpsName: string;
+      deskTpsName: string;
     }
   | {
       status: 'not-found';
@@ -98,12 +126,84 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
   const [votersMap, setVotersMap] = useState<Map<string, Voter>>(new Map());
   const [totalVotersCount, setTotalVotersCount] = useState<number>(0);
 
+  const tpsList = useMemo(() => getEffectiveTpsList(settings), [settings]);
+
+  const [deskTpsId, setDeskTpsId] = useState<string>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const fromQuery = resolveTpsIdFromQueryParam(
+        params.get('tps'),
+        getEffectiveTpsList(settings)
+      );
+      if (fromQuery) {
+        window.localStorage.setItem(DESK_TPS_STORAGE_KEY, fromQuery);
+        return fromQuery;
+      }
+      return window.localStorage.getItem(DESK_TPS_STORAGE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
+
+  // Pastikan deskTpsId tetap valid bila daftar TPS berubah, dan sinkronkan query ?tps=
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const fromQuery = resolveTpsIdFromQueryParam(params.get('tps'), tpsList);
+      if (fromQuery) {
+        setDeskTpsId(fromQuery);
+        window.localStorage.setItem(DESK_TPS_STORAGE_KEY, fromQuery);
+        return;
+      }
+    } catch {
+      // Abaikan error URLSearchParams
+    }
+
+    setDeskTpsId((prev) => {
+      if (!prev) return '';
+      const valid = tpsList.some((t) => t.id === prev);
+      if (!valid) {
+        try {
+          window.localStorage.removeItem(DESK_TPS_STORAGE_KEY);
+        } catch {
+          // Abaikan
+        }
+        return '';
+      }
+      return prev;
+    });
+  }, [tpsList]);
+
+  const activeDeskTps = useMemo(
+    () => getTpsById(deskTpsId, tpsList) || null,
+    [deskTpsId, tpsList]
+  );
+
+  const handleSelectDeskTps = (nextId: string) => {
+    setDeskTpsId(nextId);
+    try {
+      if (nextId) {
+        window.localStorage.setItem(DESK_TPS_STORAGE_KEY, nextId);
+      } else {
+        window.localStorage.removeItem(DESK_TPS_STORAGE_KEY);
+      }
+    } catch {
+      // Abaikan error penyimpanan lokal
+    }
+  };
+
   // State Kamera Scanner QR Code
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameras, setCameras] = useState<Array<{ id: string; label: string }>>([]);
   const [selectedCameraId, setSelectedCameraId] = useState<string>('');
   const [cameraStatus, setCameraStatus] = useState<'idle' | 'starting' | 'active'>('idle');
+
+  useEffect(() => {
+    if (!activeDeskTps && cameraOpen) {
+      setCameraOpen(false);
+    }
+  }, [activeDeskTps, cameraOpen]);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const scannerRef = useRef<Html5Qrcode | null>(null);
@@ -130,6 +230,9 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
               name: String(data.name || ''),
               classOrRole: String(data.classOrRole || ''),
               category: data.category,
+              tpsId: typeof data.tpsId === 'string' ? data.tpsId : '',
+              assignedTpsId: typeof data.assignedTpsId === 'string' ? data.assignedTpsId : '',
+              isDifferentTps: Boolean(data.isDifferentTps),
               checkedInAt: data.checkedInAt,
               checkedInBy: String(data.checkedInBy || ''),
               method: data.method === 'qr' ? 'qr' : 'manual',
@@ -173,12 +276,12 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
 
   // Pastikan input selalu fokus untuk menerima ketikan atau scanner QR/barcode USB
   const focusInput = useCallback(() => {
-    if (!cameraOpen) {
+    if (!cameraOpen && activeDeskTps) {
       window.setTimeout(() => {
         inputRef.current?.focus();
       }, 20);
     }
-  }, [cameraOpen]);
+  }, [cameraOpen, activeDeskTps]);
 
   useEffect(() => {
     focusInput();
@@ -192,11 +295,16 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
     };
   }, []);
 
+  const clearResultTimer = useCallback(() => {
+    if (resultTimerRef.current) {
+      window.clearTimeout(resultTimerRef.current);
+      resultTimerRef.current = null;
+    }
+  }, []);
+
   const showTimedResult = useCallback(
     (nextResult: CheckInResultState) => {
-      if (resultTimerRef.current) {
-        window.clearTimeout(resultTimerRef.current);
-      }
+      clearResultTimer();
       setResult(nextResult);
 
       const durationMs = Math.max(2, settings.attendanceResultSeconds || 4) * 1000;
@@ -206,12 +314,95 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
         focusInput();
       }, durationMs);
     },
-    [settings.attendanceResultSeconds, focusInput]
+    [settings.attendanceResultSeconds, focusInput, clearResultTimer]
+  );
+
+  // Simpan kehadiran ke Firestore (mendukung override beda TPS setelah konfirmasi petugas)
+  const commitVoterAttendance = useCallback(
+    async (voter: Voter, method: AttendanceMethod, deskTps: { id: string; name: string }, assignedTpsId: string, isDifferentTps: boolean) => {
+      type CheckInOutcome =
+        | { kind: 'already-checked-in'; checkedInAt: unknown; tpsId: string }
+        | { kind: 'already-voted' }
+        | { kind: 'created' };
+
+      const attendanceRef = doc(db, 'attendance', voter.id);
+      const outcome = await runTransaction(db, async (tx): Promise<CheckInOutcome> => {
+        const existingAttSnap = await tx.get(attendanceRef);
+        if (existingAttSnap.exists()) {
+          const existingAttData = existingAttSnap.data({ serverTimestamps: 'estimate' });
+          return {
+            kind: 'already-checked-in',
+            checkedInAt: existingAttData?.checkedInAt,
+            tpsId: String(existingAttData?.tpsId || ''),
+          };
+        }
+
+        if (voter.hasVoted) {
+          return { kind: 'already-voted' };
+        }
+
+        tx.set(attendanceRef, {
+          voterNumber: voter.id,
+          name: voter.name,
+          classOrRole: voter.classOrRole,
+          category: voter.category,
+          tpsId: deskTps.id,
+          assignedTpsId: assignedTpsId || '',
+          isDifferentTps,
+          checkedInAt: serverTimestamp(),
+          checkedInBy: user.uid,
+          method,
+        });
+        return { kind: 'created' };
+      });
+
+      if (outcome.kind === 'already-checked-in') {
+        playAttendanceSound('warning', settings.attendanceSoundEnabled);
+        showTimedResult({
+          status: 'already-checked-in',
+          voter,
+          timeText: formatTimeHHMM(outcome.checkedInAt),
+          tpsId: outcome.tpsId,
+        });
+      } else if (outcome.kind === 'already-voted') {
+        playAttendanceSound('warning', settings.attendanceSoundEnabled);
+        showTimedResult({
+          status: 'already-voted',
+          voter,
+        });
+      } else {
+        const nowText = new Date().toLocaleTimeString('id-ID', {
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        });
+        playAttendanceSound('success', settings.attendanceSoundEnabled);
+        showTimedResult({
+          status: 'success',
+          voter,
+          timeText: nowText,
+          method,
+          tpsId: deskTps.id,
+          isDifferentTps,
+          assignedTpsId,
+        });
+      }
+    },
+    [user.uid, settings.attendanceSoundEnabled, showTimedResult]
   );
 
   // Memproses pencatatan kehadiran ke Firestore menggunakan ID kanonik pemilih (mencegah duplikasi alias)
   const processCheckIn = useCallback(
     async (rawNumber: string, method: AttendanceMethod) => {
+      if (!activeDeskTps) {
+        playAttendanceSound('error', settings.attendanceSoundEnabled);
+        showTimedResult({
+          status: 'error',
+          message: 'Pilih TPS meja registrasi ini terlebih dahulu di bagian atas.',
+        });
+        return;
+      }
+
       if (!rawNumber.trim() || processingRef.current) return;
 
       processingRef.current = true;
@@ -233,65 +424,70 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
           return;
         }
 
-        type CheckInOutcome =
-          | { kind: 'already-checked-in'; checkedInAt: unknown }
-          | { kind: 'already-voted' }
-          | { kind: 'created' };
-
-        const attendanceRef = doc(db, 'attendance', voter.id);
-        const outcome = await runTransaction(db, async (tx): Promise<CheckInOutcome> => {
-          const existingAttSnap = await tx.get(attendanceRef);
-          if (existingAttSnap.exists()) {
-            const existingAttData = existingAttSnap.data({ serverTimestamps: 'estimate' });
-            return {
-              kind: 'already-checked-in',
-              checkedInAt: existingAttData?.checkedInAt,
-            };
-          }
-
-          if (voter.hasVoted) {
-            return { kind: 'already-voted' };
-          }
-
-          tx.set(attendanceRef, {
-            voterNumber: voter.id,
-            name: voter.name,
-            classOrRole: voter.classOrRole,
-            category: voter.category,
-            checkedInAt: serverTimestamp(),
-            checkedInBy: user.uid,
-            method,
-          });
-          return { kind: 'created' };
-        });
-
-        if (outcome.kind === 'already-checked-in') {
+        // Cek apakah pemilih sudah tercatat hadir atau sudah memilih sebelum menampilkan peringatan beda TPS
+        const existingAtt = attendanceList.find((a) => a.id === voter.id);
+        if (existingAtt) {
           playAttendanceSound('warning', settings.attendanceSoundEnabled);
           showTimedResult({
             status: 'already-checked-in',
             voter,
-            timeText: formatTimeHHMM(outcome.checkedInAt),
+            timeText: formatTimeHHMM(existingAtt.checkedInAt),
+            tpsId: existingAtt.tpsId || '',
           });
-        } else if (outcome.kind === 'already-voted') {
+          setInputNumber('');
+          return;
+        }
+
+        if (voter.hasVoted) {
           playAttendanceSound('warning', settings.attendanceSoundEnabled);
           showTimedResult({
             status: 'already-voted',
             voter,
           });
-        } else {
-          const nowText = new Date().toLocaleTimeString('id-ID', {
-            hour: '2-digit',
-            minute: '2-digit',
-            hour12: false,
-          });
-          playAttendanceSound('success', settings.attendanceSoundEnabled);
-          showTimedResult({
-            status: 'success',
-            voter,
-            timeText: nowText,
-            method,
-          });
+          setInputNumber('');
+          return;
         }
+
+        const assignedTps = getTpsById(voter.assignedTpsId, tpsList);
+        const isMismatch = Boolean(assignedTps && assignedTps.id !== activeDeskTps.id);
+
+        if (isMismatch && assignedTps) {
+          if (settings.tpsEnforcementMode === 'strict') {
+            playAttendanceSound('error', settings.attendanceSoundEnabled);
+            showTimedResult({
+              status: 'tps-mismatch-strict',
+              voter,
+              assignedTpsId: assignedTps.id,
+              assignedTpsName: assignedTps.name,
+              deskTpsName: activeDeskTps.name,
+            });
+            setInputNumber('');
+            return;
+          }
+
+          // Mode 'warning' (default): tahan timer & minta konfirmasi petugas meja
+          clearResultTimer();
+          playAttendanceSound('warning', settings.attendanceSoundEnabled);
+          setResult({
+            status: 'tps-mismatch-warning',
+            voter,
+            method,
+            assignedTpsId: assignedTps.id,
+            assignedTpsName: assignedTps.name,
+            deskTpsId: activeDeskTps.id,
+            deskTpsName: activeDeskTps.name,
+          });
+          setInputNumber('');
+          return;
+        }
+
+        await commitVoterAttendance(
+          voter,
+          method,
+          activeDeskTps,
+          assignedTps?.id || '',
+          false
+        );
 
         setInputNumber('');
       } catch (err) {
@@ -308,12 +504,45 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
       }
     },
     [
-      user.uid,
+      activeDeskTps,
+      attendanceList,
+      tpsList,
       settings.attendanceSoundEnabled,
+      settings.tpsEnforcementMode,
+      clearResultTimer,
+      commitVoterAttendance,
       showTimedResult,
       focusInput,
     ]
   );
+
+  const handleConfirmDifferentTps = async () => {
+    if (result?.status !== 'tps-mismatch-warning' || !activeDeskTps || processingRef.current) {
+      return;
+    }
+    processingRef.current = true;
+    setProcessing(true);
+    try {
+      await commitVoterAttendance(
+        result.voter,
+        result.method,
+        activeDeskTps,
+        result.assignedTpsId,
+        true
+      );
+    } catch (err) {
+      console.error('Gagal menyimpan kehadiran beda TPS:', err);
+      playAttendanceSound('error', settings.attendanceSoundEnabled);
+      showTimedResult({
+        status: 'error',
+        message: 'Terjadi kendala saat menyimpan daftar hadir. Silakan ulangi.',
+      });
+    } finally {
+      processingRef.current = false;
+      setProcessing(false);
+      focusInput();
+    }
+  };
 
   // Hentikan kamera scanner secara bersih
   const stopScanner = useCallback(async () => {
@@ -427,7 +656,7 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!inputNumber.trim() || processing) return;
+    if (!activeDeskTps || !inputNumber.trim() || processing) return;
     void processCheckIn(inputNumber, 'manual');
   };
 
@@ -437,6 +666,13 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
       .sort((a, b) => timestampToMillis(b.checkedInAt) - timestampToMillis(a.checkedInAt))
       .slice(0, 5);
   }, [attendanceList]);
+
+  const activeTpsCount = useMemo(() => {
+    if (!activeDeskTps) return 0;
+    return attendanceList.filter((a) => a.tpsId === activeDeskTps.id).length;
+  }, [attendanceList, activeDeskTps]);
+
+  const activeTpsColor = activeDeskTps ? getTpsColorMeta(activeDeskTps.color) : null;
 
   const renderVoterDetailsInResult = (voter: Voter, accentTextClass: string) => {
     const nipOrNisn = getDisplayNipNik(voter);
@@ -499,6 +735,37 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
           </div>
 
           <div className="flex items-center gap-2.5 flex-wrap">
+            {/* Pemilih TPS Meja Registrasi + Badge TPS Aktif */}
+            <div className="flex items-center gap-2 bg-[#0f172a] border border-slate-700 rounded-xl px-2.5 py-1.5">
+              <label
+                htmlFor="desk-tps-select"
+                className="text-xs font-bold text-slate-300 whitespace-nowrap"
+              >
+                Meja ini =
+              </label>
+              <select
+                id="desk-tps-select"
+                value={deskTpsId}
+                onChange={(e) => handleSelectDeskTps(e.target.value)}
+                className="bg-[#1e293b] border border-slate-600 rounded-lg px-2.5 py-1 text-xs font-bold text-white outline-none focus:border-blue-500 cursor-pointer"
+              >
+                <option value="">-- Pilih TPS --</option>
+                {tpsList.map((tps) => (
+                  <option key={tps.id} value={tps.id}>
+                    {tps.name}
+                  </option>
+                ))}
+              </select>
+              {activeDeskTps && activeTpsColor && (
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-extrabold ${activeTpsColor.badgeClass}`}
+                >
+                  <span className={`w-2 h-2 rounded-full ${activeTpsColor.dotClass}`} />
+                  {activeDeskTps.name}
+                </span>
+              )}
+            </div>
+
             <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-[#0f172a] border border-slate-700 text-xs">
               {settings.attendanceSoundEnabled ? (
                 <>
@@ -536,25 +803,55 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
 
       {/* Area Utama Meja Registrasi */}
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6">
+        {!activeDeskTps && (
+          <div
+            role="alert"
+            className="rounded-2xl bg-amber-500/15 border-2 border-amber-500/60 p-4 sm:p-5 flex items-start gap-3 text-amber-100 shadow-lg"
+          >
+            <AlertTriangle className="w-6 h-6 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="text-sm sm:text-base font-extrabold text-amber-200">
+                Meja ini belum memilih TPS
+              </div>
+              <p className="text-xs sm:text-sm text-amber-100/90 mt-0.5">
+                Pilih <strong>&quot;Meja ini = TPS 1 / TPS 2 / ...&quot;</strong> di pojok kanan atas
+                header sebelum memindai QR Code atau mencatat kehadiran pemilih.
+              </p>
+            </div>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Kolom Kiri: Input Nomor & Scanner QR */}
           <section className="lg:col-span-7 bg-[#1e293b] border border-slate-700/80 rounded-2xl p-6 sm:p-7 shadow-xl space-y-5">
             <div className="flex items-start justify-between gap-4">
               <div>
-                <h1 className="text-xl sm:text-2xl font-extrabold text-white tracking-tight">
-                  Catat Kehadiran Pemilih
-                </h1>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h1 className="text-xl sm:text-2xl font-extrabold text-white tracking-tight">
+                    Catat Kehadiran Pemilih
+                  </h1>
+                  {activeDeskTps && activeTpsColor && (
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg border text-xs font-extrabold ${activeTpsColor.badgeClass}`}
+                    >
+                      {activeDeskTps.name}
+                    </span>
+                  )}
+                </div>
                 <p className="text-sm text-slate-300 mt-1">
                   Siswa: NISN. Guru &amp; tenaga kependidikan: Nomor Pemilih (misal 001), NIP, atau NIK.
                 </p>
               </div>
               <button
                 type="button"
+                disabled={!activeDeskTps}
                 onClick={() => setCameraOpen((prev) => !prev)}
-                className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold transition-colors cursor-pointer shrink-0 ${
-                  cameraOpen
-                    ? 'bg-rose-600 hover:bg-rose-500 text-white'
-                    : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold transition-colors shrink-0 ${
+                  !activeDeskTps
+                    ? 'bg-slate-800 border border-slate-700 text-slate-500 cursor-not-allowed'
+                    : cameraOpen
+                    ? 'bg-rose-600 hover:bg-rose-500 text-white cursor-pointer'
+                    : 'bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer'
                 }`}
               >
                 {cameraOpen ? (
@@ -587,17 +884,22 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
                     type="text"
                     inputMode="text"
                     autoComplete="off"
-                    autoFocus
+                    autoFocus={Boolean(activeDeskTps)}
+                    disabled={!activeDeskTps}
                     value={inputNumber}
                     onChange={(e) => setInputNumber(e.target.value)}
-                    placeholder="Scan QR atau ketik NISN / Nomor Pemilih / NIP / NIK..."
-                    className="w-full min-h-[60px] pl-12 pr-4 rounded-xl bg-[#0f172a] border-2 border-slate-600 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/30 text-white font-mono-num text-xl placeholder:text-slate-500 placeholder:text-sm outline-none transition-all"
+                    placeholder={
+                      activeDeskTps
+                        ? 'Scan QR atau ketik NISN / Nomor Pemilih / NIP / NIK...'
+                        : 'Pilih TPS meja terlebih dahulu di header...'
+                    }
+                    className="w-full min-h-[60px] pl-12 pr-4 rounded-xl bg-[#0f172a] border-2 border-slate-600 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/30 disabled:opacity-50 disabled:cursor-not-allowed text-white font-mono-num text-xl placeholder:text-slate-500 placeholder:text-sm outline-none transition-all"
                   />
                 </div>
                 <button
                   type="submit"
-                  disabled={processing || !inputNumber.trim()}
-                  className="min-h-[60px] px-7 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-base font-bold transition-colors cursor-pointer whitespace-nowrap"
+                  disabled={!activeDeskTps || processing || !inputNumber.trim()}
+                  className="min-h-[60px] px-7 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-base font-bold transition-colors cursor-pointer whitespace-nowrap"
                 >
                   {processing ? 'Memeriksa...' : 'Catat Hadir'}
                 </button>
@@ -674,49 +976,145 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
                 className={`rounded-2xl p-6 sm:p-7 border-2 shadow-2xl space-y-4 ${
                   result.status === 'success'
                     ? 'bg-emerald-950/70 border-emerald-500 text-white'
-                    : result.status === 'already-checked-in' || result.status === 'already-voted'
-                    ? 'bg-amber-950/70 border-amber-500 text-white'
+                    : result.status === 'already-checked-in' ||
+                      result.status === 'already-voted' ||
+                      result.status === 'tps-mismatch-warning'
+                    ? 'bg-amber-950/80 border-amber-400 text-white'
                     : 'bg-rose-950/70 border-rose-500 text-white'
                 }`}
               >
-                {result.status === 'success' && (
+                {result.status === 'success' && (() => {
+                  const tpsObj = getTpsById(result.tpsId, tpsList);
+                  const tpsMeta = getTpsColorMeta(tpsObj?.color);
+                  return (
+                    <>
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-3 text-emerald-300">
+                          <CheckCircle2 className="w-8 h-8 shrink-0" />
+                          <span className="text-base sm:text-lg font-extrabold">
+                            Hadir tercatat pukul {result.timeText}
+                          </span>
+                        </div>
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border text-xs font-extrabold ${tpsMeta.badgeClass}`}
+                        >
+                          Tercatat di {getTpsLabel(result.tpsId, tpsList)}
+                        </span>
+                      </div>
+                      <div className="pt-3 border-t border-emerald-500/30 space-y-2">
+                        <div className="text-xs uppercase tracking-wider text-emerald-300/80 font-bold">
+                          Identitas Pemilih (Cocokkan Wajah / Kartu)
+                        </div>
+                        {renderVoterDetailsInResult(result.voter, 'text-emerald-200')}
+                        {result.isDifferentTps && result.assignedTpsId && (
+                          <div className="mt-2 rounded-xl bg-amber-500/20 border border-amber-400/50 px-3 py-2 text-xs font-bold text-amber-200">
+                            Catatan: Beda TPS (arahan asal: {getTpsLabel(result.assignedTpsId, tpsList)})
+                          </div>
+                        )}
+                        <div className="text-xs text-emerald-200/75 pt-1">
+                          Metode: {result.method === 'qr' ? 'Scan QR' : 'Input Manual'}
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
+
+                {result.status === 'tps-mismatch-warning' && (
                   <>
-                    <div className="flex items-center gap-3 text-emerald-300">
-                      <CheckCircle2 className="w-8 h-8 shrink-0" />
-                      <span className="text-base sm:text-lg font-extrabold">
-                        Hadir tercatat pukul {result.timeText}
-                      </span>
+                    <div className="flex items-start gap-3 text-amber-300">
+                      <AlertTriangle className="w-9 h-9 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="text-lg sm:text-xl font-extrabold leading-snug text-amber-200">
+                          Arahan Anda: {result.assignedTpsName}. Silakan menuju meja{' '}
+                          {result.assignedTpsName}
+                        </div>
+                        <div className="text-xs text-amber-200/80 mt-1">
+                          Meja saat ini: {result.deskTpsName} · Kehadiran belum dicatat
+                        </div>
+                      </div>
                     </div>
-                    <div className="pt-3 border-t border-emerald-500/30 space-y-2">
-                      <div className="text-xs uppercase tracking-wider text-emerald-300/80 font-bold">
-                        Identitas Pemilih (Cocokkan Wajah / Kartu)
-                      </div>
-                      {renderVoterDetailsInResult(result.voter, 'text-emerald-200')}
-                      <div className="text-xs text-emerald-200/75 pt-1">
-                        Metode: {result.method === 'qr' ? 'Scan QR' : 'Input Manual'}
-                      </div>
+
+                    <div className="pt-3 border-t border-amber-500/30 space-y-2">
+                      {renderVoterDetailsInResult(result.voter, 'text-amber-200')}
+                    </div>
+
+                    <div className="pt-2 flex flex-col sm:flex-row gap-2.5">
+                      <button
+                        type="button"
+                        disabled={processing}
+                        onClick={() => {
+                          clearResultTimer();
+                          setResult(null);
+                          setInputNumber('');
+                          focusInput();
+                        }}
+                        className="flex-1 px-4 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-extrabold cursor-pointer"
+                      >
+                        Arahkan ke {result.assignedTpsName}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={processing}
+                        onClick={() => void handleConfirmDifferentTps()}
+                        className="flex-1 px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-amber-400/50 text-amber-100 text-sm font-bold cursor-pointer"
+                      >
+                        {processing ? 'Menyimpan...' : 'Tetap catat di TPS ini'}
+                      </button>
                     </div>
                   </>
                 )}
 
-                {result.status === 'already-checked-in' && (
+                {result.status === 'tps-mismatch-strict' && (
                   <>
-                    <div className="flex items-center gap-3 text-amber-300">
-                      <AlertTriangle className="w-8 h-8 shrink-0" />
-                      <span className="text-base sm:text-lg font-extrabold">
-                        Sudah tercatat hadir pukul {result.timeText}
-                      </span>
-                    </div>
-                    <div className="pt-3 border-t border-amber-500/30 space-y-2">
-                      {renderVoterDetailsInResult(result.voter, 'text-amber-200')}
-                      {result.voter.hasVoted && (
-                        <div className="mt-3 rounded-xl bg-rose-600/30 border border-rose-400/50 p-3 text-sm font-bold text-rose-100">
-                          Pemilih ini sudah menggunakan hak pilih
+                    <div className="flex items-start gap-3 text-rose-300">
+                      <XCircle className="w-9 h-9 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="text-lg sm:text-xl font-extrabold leading-snug text-rose-200">
+                          Arahan Anda: {result.assignedTpsName}. Silakan menuju meja{' '}
+                          {result.assignedTpsName}
                         </div>
-                      )}
+                        <div className="text-xs text-rose-200/80 mt-1">
+                          Mode Wajib TPS aktif · Tidak dapat dicatat di {result.deskTpsName}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="pt-3 border-t border-rose-500/30 space-y-2">
+                      {renderVoterDetailsInResult(result.voter, 'text-rose-200')}
                     </div>
                   </>
                 )}
+
+                {result.status === 'already-checked-in' && (() => {
+                  const tpsObj = getTpsById(result.tpsId, tpsList);
+                  const tpsMeta = getTpsColorMeta(tpsObj?.color);
+                  return (
+                    <>
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-3 text-amber-300">
+                          <AlertTriangle className="w-8 h-8 shrink-0" />
+                          <span className="text-base sm:text-lg font-extrabold">
+                            Sudah tercatat hadir pukul {result.timeText}
+                          </span>
+                        </div>
+                        {result.tpsId && (
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border text-xs font-extrabold ${tpsMeta.badgeClass}`}
+                          >
+                            Tercatat di {getTpsLabel(result.tpsId, tpsList)}
+                          </span>
+                        )}
+                      </div>
+                      <div className="pt-3 border-t border-amber-500/30 space-y-2">
+                        {renderVoterDetailsInResult(result.voter, 'text-amber-200')}
+                        {result.voter.hasVoted && (
+                          <div className="mt-3 rounded-xl bg-rose-600/30 border border-rose-400/50 p-3 text-sm font-bold text-rose-100">
+                            Pemilih ini sudah menggunakan hak pilih
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  );
+                })()}
 
                 {result.status === 'already-voted' && (
                   <>
@@ -754,19 +1152,22 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
                   </div>
                 )}
 
-                <div className="pt-2 text-xs text-white/70 flex items-center justify-between">
-                  <span>Kartu menutup otomatis dalam {settings.attendanceResultSeconds} detik</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setResult(null);
-                      focusInput();
-                    }}
-                    className="underline hover:text-white cursor-pointer"
-                  >
-                    Tutup sekarang
-                  </button>
-                </div>
+                {result.status !== 'tps-mismatch-warning' && (
+                  <div className="pt-2 text-xs text-white/70 flex items-center justify-between">
+                    <span>Kartu menutup otomatis dalam {settings.attendanceResultSeconds} detik</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearResultTimer();
+                        setResult(null);
+                        focusInput();
+                      }}
+                      className="underline hover:text-white cursor-pointer"
+                    >
+                      Tutup sekarang
+                    </button>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="rounded-2xl bg-[#1e293b] border border-slate-700/80 p-7 text-center space-y-3">
@@ -797,6 +1198,12 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
                   / {totalVotersCount} pemilih
                 </span>
               </div>
+              {activeDeskTps && (
+                <div className="mt-2 text-xs text-slate-300 font-mono-num">
+                  Di {activeDeskTps.name}:{' '}
+                  <strong className="text-white">{activeTpsCount}</strong> pemilih
+                </div>
+              )}
             </div>
             <div className="mt-5 pt-4 border-t border-slate-800 flex items-center justify-between text-xs text-slate-400">
               <span>Persentase Kehadiran</span>
@@ -829,6 +1236,8 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
                     matchedVoter && matchedVoter.category !== 'siswa'
                       ? matchedVoter.nomorPemilih
                       : '';
+                  const tpsObj = getTpsById(item.tpsId, tpsList);
+                  const tpsColor = getTpsColorMeta(tpsObj?.color);
                   return (
                     <div
                       key={item.id}
@@ -850,7 +1259,19 @@ export const AttendanceDeskView: React.FC<AttendanceDeskViewProps> = ({
                           · {item.classOrRole} · {getCategoryLabel(item.category)}
                         </div>
                       </div>
-                      <div className="flex items-center gap-3 text-xs shrink-0">
+                      <div className="flex items-center gap-2 text-xs shrink-0 flex-wrap">
+                        {item.tpsId && (
+                          <span
+                            className={`px-2 py-0.5 rounded-md border text-[11px] font-bold ${tpsColor.badgeClass}`}
+                          >
+                            {getTpsLabel(item.tpsId, tpsList)}
+                          </span>
+                        )}
+                        {item.isDifferentTps && (
+                          <span className="px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[11px] font-bold">
+                            Beda TPS
+                          </span>
+                        )}
                         <span className="text-slate-400 uppercase font-mono-num">
                           {item.method === 'qr' ? 'QR' : 'Manual'}
                         </span>

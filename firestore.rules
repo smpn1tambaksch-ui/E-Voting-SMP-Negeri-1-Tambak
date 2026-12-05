@@ -60,6 +60,15 @@ service cloud.firestore {
     }
 
     // === Validation Blueprints ===
+    function isValidTpsItem(item) {
+      return item is map &&
+        item.keys().hasAll(['id', 'name', 'color']) &&
+        item.keys().hasOnly(['id', 'name', 'color']) &&
+        isValidId(item.id) && item.id.size() <= 30 &&
+        item.name is string && item.name.size() >= 1 && item.name.size() <= 40 &&
+        item.color is string && item.color.size() >= 1 && item.color.size() <= 20;
+    }
+
     function isValidSettings(data) {
       return data.keys().hasAll([
           'schoolName', 'schoolLogoUrl', 'isElectionOpen',
@@ -71,7 +80,8 @@ service cloud.firestore {
           'voteTimeoutSeconds', 'resetAfterSubmitSeconds',
           'officerMode', 'showPublicResults', 'announcement',
           'requireAttendanceBeforeVote', 'attendanceResultSeconds', 'attendanceSoundEnabled',
-          'lastNomorPemilih', 'updatedAt'
+          'lastNomorPemilih', 'tpsList', 'tpsEnforcementMode', 'tpsMinVotesDisplay',
+          'updatedAt'
         ]) &&
         data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 120 &&
         data.schoolLogoUrl is string && data.schoolLogoUrl.size() <= 500 &&
@@ -85,6 +95,19 @@ service cloud.firestore {
         (!('attendanceResultSeconds' in data) || (data.attendanceResultSeconds is int && data.attendanceResultSeconds >= 2 && data.attendanceResultSeconds <= 30)) &&
         (!('attendanceSoundEnabled' in data) || data.attendanceSoundEnabled is bool) &&
         (!('lastNomorPemilih' in data) || (data.lastNomorPemilih is int && data.lastNomorPemilih >= 0 && data.lastNomorPemilih <= 999999)) &&
+        (!('tpsList' in data) || (
+          data.tpsList is list &&
+          data.tpsList.size() >= 1 &&
+          data.tpsList.size() <= 6 &&
+          isValidTpsItem(data.tpsList[0]) &&
+          (data.tpsList.size() < 2 || isValidTpsItem(data.tpsList[1])) &&
+          (data.tpsList.size() < 3 || isValidTpsItem(data.tpsList[2])) &&
+          (data.tpsList.size() < 4 || isValidTpsItem(data.tpsList[3])) &&
+          (data.tpsList.size() < 5 || isValidTpsItem(data.tpsList[4])) &&
+          (data.tpsList.size() < 6 || isValidTpsItem(data.tpsList[5]))
+        )) &&
+        (!('tpsEnforcementMode' in data) || data.tpsEnforcementMode in ['warning', 'strict']) &&
+        (!('tpsMinVotesDisplay' in data) || (data.tpsMinVotesDisplay is int && data.tpsMinVotesDisplay >= 0 && data.tpsMinVotesDisplay <= 1000)) &&
         data.updatedAt == request.time;
     }
 
@@ -115,7 +138,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'voterNumber', 'name', 'classOrRole', 'category',
-          'nomorPemilih', 'nipNik', 'jabatanKelompok',
+          'nomorPemilih', 'nipNik', 'jabatanKelompok', 'assignedTpsId',
           'hasVoted', 'votedAt', 'createdAt', 'updatedAt'
         ]) &&
         data.voterNumber is string && data.voterNumber.size() >= 1 && data.voterNumber.size() <= 40 &&
@@ -127,6 +150,7 @@ service cloud.firestore {
         (!('nomorPemilih' in data) || (data.nomorPemilih is string && data.nomorPemilih.size() <= 20)) &&
         (!('nipNik' in data) || (data.nipNik is string && data.nipNik.size() <= 40)) &&
         (!('jabatanKelompok' in data) || (data.jabatanKelompok is string && data.jabatanKelompok.size() <= 60)) &&
+        (!('assignedTpsId' in data) || (data.assignedTpsId is string && data.assignedTpsId.size() <= 40 && (data.assignedTpsId == '' || isValidId(data.assignedTpsId)))) &&
         data.hasVoted is bool &&
         (data.votedAt == null || data.votedAt is timestamp) &&
         data.createdAt is timestamp &&
@@ -135,16 +159,19 @@ service cloud.firestore {
 
     function isValidVote(data) {
       return data.keys().hasAll([
-          'electionScope', 'osisCandidateId', 'pramukaCandidateId', 'pmrCandidateId', 'createdAt'
+          'electionScope', 'osisCandidateId', 'pramukaCandidateId', 'pmrCandidateId', 'tpsId', 'voteDate'
         ]) &&
         data.keys().hasOnly([
-          'electionScope', 'osisCandidateId', 'pramukaCandidateId', 'pmrCandidateId', 'createdAt'
+          'electionScope', 'osisCandidateId', 'pramukaCandidateId', 'pmrCandidateId', 'tpsId', 'voteDate'
         ]) &&
         data.electionScope == 'smpn1tambak' &&
         isValidId(data.osisCandidateId) &&
         isValidId(data.pramukaCandidateId) &&
         isValidId(data.pmrCandidateId) &&
-        data.createdAt == request.time;
+        data.tpsId is string && data.tpsId.size() >= 1 && data.tpsId.size() <= 40 &&
+        (data.tpsId == 'Tanpa TPS' || isValidId(data.tpsId)) &&
+        data.voteDate is string && data.voteDate.size() == 10 &&
+        data.voteDate.matches('^\\d{4}-\\d{2}-\\d{2}$');
     }
 
     function isValidPanitia(data) {
@@ -166,11 +193,13 @@ service cloud.firestore {
     function isValidAttendance(data, voterId) {
       return data.keys().hasAll([
           'voterNumber', 'name', 'classOrRole', 'category',
-          'checkedInAt', 'checkedInBy', 'method'
+          'tpsId', 'checkedInAt', 'checkedInBy', 'method'
         ]) &&
         data.keys().hasOnly([
           'voterNumber', 'name', 'classOrRole', 'category',
-          'checkedInAt', 'checkedInBy', 'method'
+          'tpsId', 'assignedTpsId', 'isDifferentTps',
+          'checkedInAt', 'checkedInBy', 'method',
+          'updatedAt', 'updatedBy'
         ]) &&
         data.voterNumber is string && data.voterNumber.size() >= 1 && data.voterNumber.size() <= 40 &&
         data.voterNumber == voterId &&
@@ -178,9 +207,15 @@ service cloud.firestore {
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
         data.classOrRole is string && data.classOrRole.size() >= 1 && data.classOrRole.size() <= 80 &&
         data.category in ['siswa', 'guru', 'karyawan'] &&
+        data.tpsId is string && data.tpsId.size() >= 1 && data.tpsId.size() <= 40 &&
+        isValidId(data.tpsId) &&
+        (!('assignedTpsId' in data) || (data.assignedTpsId is string && data.assignedTpsId.size() <= 40 && (data.assignedTpsId == '' || isValidId(data.assignedTpsId)))) &&
+        (!('isDifferentTps' in data) || data.isDifferentTps is bool) &&
         data.checkedInAt is timestamp &&
         data.checkedInBy is string && data.checkedInBy.size() >= 1 && data.checkedInBy.size() <= 128 &&
-        data.method in ['manual', 'qr'];
+        data.method in ['manual', 'qr'] &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp) &&
+        (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
     }
 
     function isValidVoterLookup(data) {
@@ -243,14 +278,14 @@ service cloud.firestore {
         incoming().createdAt == request.time && incoming().updatedAt == request.time &&
         incoming().hasVoted == false && incoming().votedAt == null;
       allow update: if isValidId(voterId) && isValidVoter(incoming(), voterId) && (
-        // Action 1: Panitia/Admin mengubah data pemilih, nomor pemilih, atau mereset data uji coba
+        // Action 1: Panitia/Admin mengubah data pemilih, nomor pemilih, TPS arahan, atau mereset data uji coba
         (isAdmin() &&
           incoming().voterNumber == existing().voterNumber &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'name', 'classOrRole', 'category', 'nomorPemilih', 'nipNik', 'jabatanKelompok',
-            'hasVoted', 'votedAt', 'updatedAt'
+            'assignedTpsId', 'hasVoted', 'votedAt', 'updatedAt'
           ])
         ) ||
         // Action 2: Bilik suara menandai sudah memilih (kunci terminal: false -> true)
@@ -322,7 +357,11 @@ service cloud.firestore {
         isValidId(voterId) &&
         isValidAttendance(incoming(), voterId) &&
         incoming().voterNumber == existing().voterNumber &&
-        incoming().checkedInAt == existing().checkedInAt;
+        incoming().checkedInAt == existing().checkedInAt &&
+        incoming().checkedInBy == existing().checkedInBy &&
+        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time) &&
+        (!('updatedBy' in incoming()) || incoming().updatedBy == request.auth.uid) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['tpsId', 'assignedTpsId', 'isDifferentTps', 'updatedAt', 'updatedBy']);
       allow delete: if isSuperAdmin() && isValidId(voterId);
     }
 

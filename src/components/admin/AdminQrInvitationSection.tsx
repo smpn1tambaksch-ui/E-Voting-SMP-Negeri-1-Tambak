@@ -8,7 +8,7 @@ import {
   QrCode,
   Search,
 } from 'lucide-react';
-import { Voter, VoterCategory } from '../../types';
+import { DEFAULT_SETTINGS, ElectionSettings, Voter, VoterCategory } from '../../types';
 import {
   buildQrFileNameForVoter,
   downloadBlob,
@@ -17,6 +17,11 @@ import {
   generateVoterQrDataUrl,
   getQrPayloadForVoter,
 } from '../../utils/qrUtils';
+import {
+  getEffectiveTpsList,
+  getTpsById,
+  getTpsColorMeta,
+} from '../../utils/tpsUtils';
 import {
   getCategoryLabel,
   getDisplayNipNik,
@@ -27,21 +32,25 @@ import {
 interface AdminQrInvitationSectionProps {
   voters: Voter[];
   schoolName: string;
+  settings?: ElectionSettings;
 }
 
 /**
  * Menu Admin "QR Undangan":
  * - Non-siswa: isi QR adalah Nomor Pemilih (misal "001"), tampil besar di kartu, nama file 001_Nama.png
  * - Siswa: isi QR adalah NISN, nama file NISN_Nama.png
- * - Unduh PNG satuan, unduh massal ZIP, cetak A4 per kelompok/kelas, serta Mail Merge CSV
+ * - Menampilkan lencana TPS arahan pemilih di kartu pratinjau, kartu cetak A4, dan Mail Merge CSV
  */
 export const AdminQrInvitationSection: React.FC<AdminQrInvitationSectionProps> = ({
   voters,
   schoolName,
+  settings = DEFAULT_SETTINGS,
 }) => {
   const [categoryFilter, setCategoryFilter] = useState<'all' | VoterCategory>('all');
   const [classFilter, setClassFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
+
+  const tpsList = useMemo(() => getEffectiveTpsList(settings), [settings]);
 
   const [selectedVoterId, setSelectedVoterId] = useState<string | null>(null);
   const [previewQrUrl, setPreviewQrUrl] = useState<string>('');
@@ -205,7 +214,7 @@ export const AdminQrInvitationSection: React.FC<AdminQrInvitationSectionProps> =
                 type="button"
                 disabled={filteredVoters.length === 0}
                 onClick={() =>
-                  exportMailMergeCsv(filteredVoters, 'mail-merge-qr-undangan.csv')
+                  exportMailMergeCsv(filteredVoters, 'mail-merge-qr-undangan.csv', tpsList)
                 }
                 className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
               >
@@ -324,8 +333,23 @@ export const AdminQrInvitationSection: React.FC<AdminQrInvitationSectionProps> =
                 </div>
 
                 <div className="bg-white text-slate-900 rounded-2xl p-6 max-w-xs mx-auto shadow-lg space-y-3">
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                    {schoolName}
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                      {schoolName}
+                    </div>
+                    {(() => {
+                      const assignedTps = getTpsById(selectedVoter.assignedTpsId, tpsList);
+                      if (!assignedTps) return null;
+                      const style = getTpsColorMeta(assignedTps.color).printBadgeStyle;
+                      return (
+                        <span
+                          className="px-2 py-0.5 rounded-md border text-[10px] font-extrabold uppercase tracking-wide"
+                          style={style}
+                        >
+                          {assignedTps.name}
+                        </span>
+                      );
+                    })()}
                   </div>
                   {selectedVoter.category !== 'siswa' && selectedVoter.nomorPemilih && (
                     <div className="inline-block px-4 py-1 rounded-xl bg-slate-900 text-white">
@@ -414,13 +438,27 @@ export const AdminQrInvitationSection: React.FC<AdminQrInvitationSectionProps> =
               {groupVoters.map((voter) => {
                 const payload = getQrPayloadForVoter(voter);
                 const nipOrNisn = getDisplayNipNik(voter);
+                const assignedTps = getTpsById(voter.assignedTpsId, tpsList);
+                const tpsBadgeStyle = assignedTps
+                  ? getTpsColorMeta(assignedTps.color).printBadgeStyle
+                  : null;
                 return (
                   <div
                     key={voter.id}
                     className="print-avoid-break border border-dashed border-slate-500 rounded-lg p-3 text-center bg-white flex flex-col items-center justify-between"
                   >
-                    <div className="text-[9px] font-bold uppercase tracking-wider text-slate-600">
-                      {schoolName}
+                    <div className="w-full flex items-center justify-between gap-1">
+                      <div className="text-[9px] font-bold uppercase tracking-wider text-slate-600 truncate">
+                        {schoolName}
+                      </div>
+                      {assignedTps && tpsBadgeStyle && (
+                        <span
+                          className="px-1.5 py-0.5 rounded border text-[8px] font-extrabold uppercase shrink-0"
+                          style={tpsBadgeStyle}
+                        >
+                          {assignedTps.name}
+                        </span>
+                      )}
                     </div>
 
                     {voter.category !== 'siswa' && voter.nomorPemilih && (

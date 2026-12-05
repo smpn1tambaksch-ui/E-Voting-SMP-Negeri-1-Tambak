@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { deleteDoc, doc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { deleteDoc, doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import {
+  AlertTriangle,
+  ArrowLeftRight,
   CheckCircle2,
   Download,
   Printer,
@@ -13,8 +15,20 @@ import {
   X,
 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../../firebase';
-import { AttendanceRecord, Voter, VoterCategory } from '../../types';
+import {
+  AttendanceRecord,
+  DEFAULT_SETTINGS,
+  ElectionSettings,
+  Voter,
+  VoterCategory,
+} from '../../types';
 import { exportAttendanceToCsv, formatTimeHHMM } from '../../utils/qrUtils';
+import {
+  getEffectiveTpsList,
+  getTpsById,
+  getTpsColorMeta,
+  getTpsLabel,
+} from '../../utils/tpsUtils';
 import {
   getCategoryLabel,
   getDisplayNipNik,
@@ -27,6 +41,7 @@ interface AdminAttendanceSectionProps {
   voters: Voter[];
   attendance: AttendanceRecord[];
   schoolName: string;
+  settings?: ElectionSettings;
   currentUserId: string;
   isSuperAdmin: boolean;
 }
@@ -39,27 +54,33 @@ type AttendanceStatusFilter =
 
 /**
  * Menu Admin "Daftar Hadir" realtime:
- * - Ringkasan total pemilih, sudah hadir, belum hadir, hadir tapi belum memilih, serta % per kategori
- * - Tabel lengkap dengan kolom Nomor Pemilih, pencarian, filter kategori (Tenaga Kependidikan), kelas, dan status
- * - Urutan non-siswa berdasarkan Nomor Pemilih
+ * - Ringkasan total pemilih, sudah hadir, belum hadir, hadir tapi belum memilih, beda TPS, serta % per kategori
+ * - Tabel lengkap dengan kolom Nomor Pemilih, TPS Meja, pencarian, filter kategori, kelas, status, dan filter TPS
+ * - Aksi admin: Catat Hadir Manual (pilih TPS), Ubah TPS, dan Batalkan Kehadiran (dengan peringatan suara tetap aman)
  * - Ekspor CSV dan cetak daftar hadir A4
  */
 export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
   voters,
   attendance,
   schoolName,
+  settings = DEFAULT_SETTINGS,
   currentUserId,
   isSuperAdmin,
 }) => {
   const [categoryFilter, setCategoryFilter] = useState<'all' | VoterCategory>('all');
   const [classFilter, setClassFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<AttendanceStatusFilter>('all');
+  const [tpsFilter, setTpsFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
+  const tpsList = useMemo(() => getEffectiveTpsList(settings), [settings]);
+
   const [confirmAction, setConfirmAction] = useState<{
-    type: 'check-in' | 'cancel';
+    type: 'check-in' | 'cancel' | 'edit-tps';
     voter: Voter;
+    attendance?: AttendanceRecord;
   } | null>(null);
+  const [selectedActionTpsId, setSelectedActionTpsId] = useState<string>('');
   const [actionBusy, setActionBusy] = useState(false);
 
   const attendanceMap = useMemo(() => {
@@ -72,6 +93,7 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
     const total = voters.length;
     let checkedIn = 0;
     let checkedInNotVoted = 0;
+    let differentTpsCount = 0;
 
     const byCat: Record<VoterCategory, { total: number; present: number }> = {
       siswa: { total: 0, present: 0 },
@@ -81,12 +103,15 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
 
     voters.forEach((v) => {
       byCat[v.category].total += 1;
-      const isPresent = attendanceMap.has(v.id);
-      if (isPresent) {
+      const att = attendanceMap.get(v.id);
+      if (att) {
         checkedIn += 1;
         byCat[v.category].present += 1;
         if (!v.hasVoted) {
           checkedInNotVoted += 1;
+        }
+        if (att.isDifferentTps) {
+          differentTpsCount += 1;
         }
       }
     });
@@ -99,6 +124,7 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
       checkedIn,
       notCheckedIn: total - checkedIn,
       checkedInNotVoted,
+      differentTpsCount,
       siswaPct: pct(byCat.siswa.present, byCat.siswa.total),
       guruPct: pct(byCat.guru.present, byCat.guru.total),
       karyawanPct: pct(byCat.karyawan.present, byCat.karyawan.total),
@@ -127,6 +153,14 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
         if (statusFilter === 'checked-in-not-voted') return Boolean(att) && !voter.hasVoted;
         return true;
       })
+      .filter((voter) => {
+        if (tpsFilter === 'all') return true;
+        const att = attendanceMap.get(voter.id);
+        if (tpsFilter === 'diff-tps') return Boolean(att?.isDifferentTps);
+        if (tpsFilter === 'no-tps') return Boolean(att && !att.tpsId);
+        // Cocokkan dengan TPS Meja (jika sudah hadir) atau TPS Arahan (jika belum hadir)
+        return att ? att.tpsId === tpsFilter : voter.assignedTpsId === tpsFilter;
+      })
       .filter((voter) => matchesVoterSearch(voter, searchQuery));
 
     const sortedVoters = sortVotersList(matchingVoters);
@@ -134,7 +168,7 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
       voter,
       attendance: attendanceMap.get(voter.id),
     }));
-  }, [voters, attendanceMap, categoryFilter, classFilter, statusFilter, searchQuery]);
+  }, [voters, attendanceMap, categoryFilter, classFilter, statusFilter, tpsFilter, searchQuery]);
 
   // Pengelompokan untuk layout Cetak Daftar Hadir A4
   const groupedForPrint = useMemo(() => {
@@ -151,6 +185,24 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
     return Array.from(groups.entries());
   }, [filteredRows]);
 
+  const openActionModal = (
+    type: 'check-in' | 'cancel' | 'edit-tps',
+    voter: Voter,
+    att?: AttendanceRecord
+  ) => {
+    const fallbackTps = tpsList[0]?.id || 'tps_1';
+    if (type === 'edit-tps') {
+      setSelectedActionTpsId(att?.tpsId || voter.assignedTpsId || fallbackTps);
+    } else if (type === 'check-in') {
+      setSelectedActionTpsId(
+        voter.assignedTpsId && getTpsById(voter.assignedTpsId, tpsList)
+          ? voter.assignedTpsId
+          : fallbackTps
+      );
+    }
+    setConfirmAction({ type, voter, attendance: att });
+  };
+
   const handleConfirmAdminAction = async () => {
     if (!confirmAction || !isSuperAdmin) return;
     const { type, voter } = confirmAction;
@@ -159,14 +211,31 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
     try {
       const ref = doc(db, 'attendance', voter.id);
       if (type === 'check-in') {
+        const chosenTpsId = selectedActionTpsId || tpsList[0]?.id || 'tps_1';
+        const assignedTpsId = voter.assignedTpsId || '';
+        const isDifferentTps = Boolean(assignedTpsId && assignedTpsId !== chosenTpsId);
         await setDoc(ref, {
           voterNumber: voter.id,
           name: voter.name,
           classOrRole: voter.classOrRole,
           category: voter.category,
+          tpsId: chosenTpsId,
+          assignedTpsId,
+          isDifferentTps,
           checkedInAt: serverTimestamp(),
           checkedInBy: currentUserId,
           method: 'manual',
+        });
+      } else if (type === 'edit-tps') {
+        const chosenTpsId = selectedActionTpsId || tpsList[0]?.id || 'tps_1';
+        const assignedTpsId = voter.assignedTpsId || '';
+        const isDifferentTps = Boolean(assignedTpsId && assignedTpsId !== chosenTpsId);
+        await updateDoc(ref, {
+          tpsId: chosenTpsId,
+          assignedTpsId,
+          isDifferentTps,
+          updatedAt: serverTimestamp(),
+          updatedBy: currentUserId,
         });
       } else {
         await deleteDoc(ref);
@@ -175,7 +244,7 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
     } catch (err) {
       handleFirestoreError(
         err,
-        type === 'check-in' ? OperationType.WRITE : OperationType.DELETE,
+        type === 'cancel' ? OperationType.DELETE : OperationType.WRITE,
         `attendance/${voter.id}`
       );
     } finally {
@@ -195,7 +264,7 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
       {/* Tampilan Layar Dashboard (disembunyikan saat mencetak) */}
       <div className="space-y-6 print:hidden">
         {/* Ringkasan Angka Kehadiran */}
-        <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
           <div className="rounded-2xl bg-[#1e293b] border border-slate-700/80 p-5">
             <div className="flex items-center justify-between mb-2">
               <span className="text-xs font-bold text-slate-400">Total Pemilih</span>
@@ -233,6 +302,16 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
             </div>
             <div className="font-mono-num text-3xl font-extrabold text-white">
               <AnimatedNumber value={summary.checkedInNotVoted} />
+            </div>
+          </div>
+
+          <div className="rounded-2xl bg-[#1e293b] border border-yellow-500/35 p-5">
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-xs font-bold text-yellow-300">Beda TPS</span>
+              <ArrowLeftRight className="w-4 h-4 text-yellow-400" />
+            </div>
+            <div className="font-mono-num text-3xl font-extrabold text-white">
+              <AnimatedNumber value={summary.differentTpsCount} />
             </div>
           </div>
         </section>
@@ -321,13 +400,29 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
                 <option value="not-checked-in">Belum Hadir</option>
                 <option value="checked-in-not-voted">Hadir tapi Belum Memilih</option>
               </select>
+
+              <select
+                value={tpsFilter}
+                onChange={(e) => setTpsFilter(e.target.value)}
+                aria-label="Filter TPS meja registrasi"
+                className="px-3 py-2 rounded-xl bg-[#0f172a] border border-slate-700 text-xs font-semibold text-slate-200 outline-none"
+              >
+                <option value="all">Semua TPS</option>
+                {tpsList.map((tps) => (
+                  <option key={tps.id} value={tps.id}>
+                    {tps.name}
+                  </option>
+                ))}
+                <option value="diff-tps">Beda TPS ({summary.differentTpsCount})</option>
+                <option value="no-tps">Tanpa TPS</option>
+              </select>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() =>
-                  exportAttendanceToCsv(filteredRows, 'daftar-hadir-smpn1-tambak.csv')
+                  exportAttendanceToCsv(filteredRows, 'daftar-hadir-smpn1-tambak.csv', tpsList)
                 }
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
               >
@@ -375,6 +470,7 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
                     <th className="px-4 py-3.5">Nama</th>
                     <th className="px-4 py-3.5">Jabatan / Kelas</th>
                     <th className="px-4 py-3.5">Kategori</th>
+                    <th className="px-4 py-3.5">TPS</th>
                     <th className="px-4 py-3.5">Status Hadir</th>
                     <th className="px-4 py-3.5">Jam Hadir</th>
                     <th className="px-4 py-3.5">Status Memilih</th>
@@ -382,78 +478,128 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800">
-                  {filteredRows.map(({ voter, attendance: att }, idx) => (
-                    <tr key={voter.id} className="hover:bg-slate-800/40 transition-colors">
-                      <td className="px-4 py-3 font-mono-num text-slate-400">{idx + 1}</td>
-                      <td className="px-4 py-3 font-mono-num">
-                        {voter.category === 'siswa' ? (
-                          <span className="text-slate-600">—</span>
-                        ) : voter.nomorPemilih ? (
-                          <span className="inline-flex px-2.5 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-bold text-xs">
-                            {voter.nomorPemilih}
-                          </span>
-                        ) : (
-                          <span className="text-slate-500">—</span>
-                        )}
-                      </td>
-                      <td className="px-4 py-3 font-mono-num text-slate-300">
-                        {getDisplayNipNik(voter) || '—'}
-                      </td>
-                      <td className="px-4 py-3 font-semibold text-white">{voter.name}</td>
-                      <td className="px-4 py-3 text-slate-300">{voter.classOrRole}</td>
-                      <td className="px-4 py-3 text-slate-300">
-                        {getCategoryLabel(voter.category)}
-                      </td>
-                      <td className="px-4 py-3">
-                        {att ? (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-bold">
-                            Hadir ({att.method === 'qr' ? 'QR' : 'Manual'})
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-400 text-xs font-semibold">
-                            Belum Hadir
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-4 py-3 font-mono-num text-slate-200">
-                        {att ? formatTimeHHMM(att.checkedInAt) : '—'}
-                      </td>
-                      <td className="px-4 py-3">
-                        {voter.hasVoted ? (
-                          <span className="text-xs font-bold text-emerald-400">
-                            ✓ Sudah Memilih
-                          </span>
-                        ) : (
-                          <span className="text-xs font-semibold text-amber-400">
-                            Belum Memilih
-                          </span>
-                        )}
-                      </td>
-                      {isSuperAdmin && (
-                        <td className="px-4 py-3 text-right">
-                          {att ? (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmAction({ type: 'cancel', voter })}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-300 text-xs font-semibold cursor-pointer whitespace-nowrap"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              <span>Batalkan Kehadiran</span>
-                            </button>
+                  {filteredRows.map(({ voter, attendance: att }, idx) => {
+                    const actualTps = att ? getTpsById(att.tpsId, tpsList) : undefined;
+                    const actualTpsColor = getTpsColorMeta(actualTps?.color);
+                    const assignedTps = voter.assignedTpsId
+                      ? getTpsById(voter.assignedTpsId, tpsList)
+                      : undefined;
+                    return (
+                      <tr key={voter.id} className="hover:bg-slate-800/40 transition-colors">
+                        <td className="px-4 py-3 font-mono-num text-slate-400">{idx + 1}</td>
+                        <td className="px-4 py-3 font-mono-num">
+                          {voter.category === 'siswa' ? (
+                            <span className="text-slate-600">—</span>
+                          ) : voter.nomorPemilih ? (
+                            <span className="inline-flex px-2.5 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-bold text-xs">
+                              {voter.nomorPemilih}
+                            </span>
                           ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmAction({ type: 'check-in', voter })}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-blue-300 text-xs font-semibold cursor-pointer whitespace-nowrap"
-                            >
-                              <UserPlus className="w-3.5 h-3.5" />
-                              <span>Catat Hadir Manual</span>
-                            </button>
+                            <span className="text-slate-500">—</span>
                           )}
                         </td>
-                      )}
-                    </tr>
-                  ))}
+                        <td className="px-4 py-3 font-mono-num text-slate-300">
+                          {getDisplayNipNik(voter) || '—'}
+                        </td>
+                        <td className="px-4 py-3 font-semibold text-white">{voter.name}</td>
+                        <td className="px-4 py-3 text-slate-300">{voter.classOrRole}</td>
+                        <td className="px-4 py-3 text-slate-300">
+                          {getCategoryLabel(voter.category)}
+                        </td>
+                        <td className="px-4 py-3">
+                          {att ? (
+                            <div className="space-y-1">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {att.tpsId ? (
+                                  <span
+                                    className={`inline-flex px-2 py-0.5 rounded-md border text-[11px] font-bold ${actualTpsColor.badgeClass}`}
+                                  >
+                                    {getTpsLabel(att.tpsId, tpsList)}
+                                  </span>
+                                ) : (
+                                  <span className="text-xs text-slate-500">Tanpa TPS</span>
+                                )}
+                                {att.isDifferentTps && (
+                                  <span className="inline-flex px-1.5 py-0.5 rounded-md bg-amber-500/20 border border-amber-500/50 text-amber-300 text-[10px] font-bold">
+                                    Beda TPS
+                                  </span>
+                                )}
+                              </div>
+                              {att.isDifferentTps && (att.assignedTpsId || voter.assignedTpsId) && (
+                                <div className="text-[11px] text-amber-200/75">
+                                  Arahan: {getTpsLabel(att.assignedTpsId || voter.assignedTpsId, tpsList)}
+                                </div>
+                              )}
+                            </div>
+                          ) : assignedTps ? (
+                            <span className="text-[11px] text-slate-400">
+                              Arahan: {assignedTps.name}
+                            </span>
+                          ) : (
+                            <span className="text-slate-600">—</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          {att ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-bold">
+                              Hadir ({att.method === 'qr' ? 'QR' : 'Manual'})
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-400 text-xs font-semibold">
+                              Belum Hadir
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 font-mono-num text-slate-200">
+                          {att ? formatTimeHHMM(att.checkedInAt) : '—'}
+                        </td>
+                        <td className="px-4 py-3">
+                          {voter.hasVoted ? (
+                            <span className="text-xs font-bold text-emerald-400">
+                              ✓ Sudah Memilih
+                            </span>
+                          ) : (
+                            <span className="text-xs font-semibold text-amber-400">
+                              Belum Memilih
+                            </span>
+                          )}
+                        </td>
+                        {isSuperAdmin && (
+                          <td className="px-4 py-3 text-right">
+                            {att ? (
+                              <div className="inline-flex items-center justify-end gap-1.5 flex-wrap">
+                                <button
+                                  type="button"
+                                  onClick={() => openActionModal('edit-tps', voter, att)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-700/70 hover:bg-slate-600 border border-slate-600 text-slate-200 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                                >
+                                  <ArrowLeftRight className="w-3.5 h-3.5" />
+                                  <span>Ubah TPS</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openActionModal('cancel', voter, att)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-300 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <span>Batalkan</span>
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => openActionModal('check-in', voter)}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-blue-300 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                              >
+                                <UserPlus className="w-3.5 h-3.5" />
+                                <span>Catat Hadir Manual</span>
+                              </button>
+                            )}
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -472,6 +618,8 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
                 <h3 className="text-lg font-bold text-white">
                   {confirmAction.type === 'check-in'
                     ? 'Konfirmasi Catat Hadir Manual'
+                    : confirmAction.type === 'edit-tps'
+                    ? 'Ubah TPS Kehadiran Pemilih'
                     : 'Konfirmasi Batalkan Kehadiran'}
                 </h3>
                 <button
@@ -498,13 +646,49 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
                   </span>{' '}
                   · {confirmAction.voter.classOrRole} ({getCategoryLabel(confirmAction.voter.category)})
                 </div>
+                {confirmAction.voter.assignedTpsId && (
+                  <div className="text-xs text-blue-300 pt-1">
+                    TPS Arahan: {getTpsLabel(confirmAction.voter.assignedTpsId, tpsList)}
+                  </div>
+                )}
               </div>
 
-              <p className="text-xs text-slate-300 leading-relaxed">
-                {confirmAction.type === 'check-in'
-                  ? 'Tindakan darurat ini akan mencatat pemilih sebagai HADIR pada meja registrasi sehingga dapat melanjutkan ke bilik suara.'
-                  : 'Catatan kehadiran pemilih ini akan dihapus dari daftar hadir.'}
-              </p>
+              {(confirmAction.type === 'check-in' || confirmAction.type === 'edit-tps') && (
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-slate-300">
+                    Pilih Meja TPS
+                  </label>
+                  <select
+                    value={selectedActionTpsId}
+                    onChange={(e) => setSelectedActionTpsId(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#0f172a] border border-slate-700 text-white text-sm font-semibold outline-none focus:border-blue-500"
+                  >
+                    {tpsList.map((tps) => (
+                      <option key={tps.id} value={tps.id}>
+                        {tps.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {confirmAction.type === 'cancel' ? (
+                <div className="rounded-xl bg-amber-500/15 border border-amber-500/45 p-3.5 text-xs text-amber-200 flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <span className="leading-relaxed">
+                    Catatan kehadiran pemilih ini akan dihapus dari daftar hadir.{' '}
+                    <strong>
+                      Pembatalan kehadiran tidak mengubah atau menghapus suara yang sudah masuk.
+                    </strong>
+                  </span>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  {confirmAction.type === 'check-in'
+                    ? 'Tindakan darurat ini akan mencatat pemilih sebagai HADIR pada meja TPS terpilih sehingga dapat melanjutkan ke bilik suara.'
+                    : 'Memindahkan catatan kehadiran pemilih ke TPS terpilih tanpa mengubah jam hadir atau suara yang telah masuk.'}
+                </p>
+              )}
 
               <div className="flex justify-end gap-2 pt-2">
                 <button
@@ -520,15 +704,17 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
                   disabled={actionBusy}
                   onClick={handleConfirmAdminAction}
                   className={`px-5 py-2 rounded-xl text-white text-xs font-bold cursor-pointer ${
-                    confirmAction.type === 'check-in'
-                      ? 'bg-blue-600 hover:bg-blue-500'
-                      : 'bg-rose-600 hover:bg-rose-500'
+                    confirmAction.type === 'cancel'
+                      ? 'bg-rose-600 hover:bg-rose-500'
+                      : 'bg-blue-600 hover:bg-blue-500'
                   }`}
                 >
                   {actionBusy
                     ? 'Memproses...'
                     : confirmAction.type === 'check-in'
                     ? 'Ya, Catat Hadir'
+                    : confirmAction.type === 'edit-tps'
+                    ? 'Simpan TPS'
                     : 'Ya, Batalkan'}
                 </button>
               </div>
@@ -571,10 +757,13 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
                   </th>
                   <th className="border border-slate-400 px-2 py-2 text-left">Nama Lengkap</th>
                   <th className="border border-slate-400 px-2 py-2 text-center w-20">
+                    TPS
+                  </th>
+                  <th className="border border-slate-400 px-2 py-2 text-center w-20">
                     Status Hadir
                   </th>
                   <th className="border border-slate-400 px-2 py-2 text-center w-16">Jam</th>
-                  <th className="border border-slate-400 px-2 py-2 text-center w-32">
+                  <th className="border border-slate-400 px-2 py-2 text-center w-28">
                     Tanda Tangan
                   </th>
                 </tr>
@@ -593,6 +782,13 @@ export const AdminAttendanceSection: React.FC<AdminAttendanceSectionProps> = ({
                     </td>
                     <td className="border border-slate-400 px-2 py-2.5 font-semibold">
                       {voter.name}
+                    </td>
+                    <td className="border border-slate-400 px-2 py-2.5 text-center">
+                      {att
+                        ? getTpsLabel(att.tpsId, tpsList)
+                        : voter.assignedTpsId
+                        ? getTpsLabel(voter.assignedTpsId, tpsList)
+                        : '—'}
                     </td>
                     <td className="border border-slate-400 px-2 py-2.5 text-center">
                       {att ? 'Hadir' : 'Belum'}

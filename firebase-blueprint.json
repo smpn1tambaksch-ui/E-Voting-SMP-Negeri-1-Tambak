@@ -57,6 +57,19 @@
           "type": "integer",
           "description": "Nomor pemilih non-siswa tertinggi yang pernah diterbitkan agar nomor yang dihapus tidak dipakai ulang."
         },
+        "tpsList": {
+          "type": "array",
+          "description": "Daftar TPS maksimal 6 lokasi beserta ID, nama, dan warna."
+        },
+        "tpsEnforcementMode": {
+          "type": "string",
+          "enum": ["warning", "strict"],
+          "description": "Mode validasi meja TPS di /absen: warning (peringatan) atau strict (wajib sesuai arahan)."
+        },
+        "tpsMinVotesDisplay": {
+          "type": "integer",
+          "description": "Batas minimum jumlah suara per TPS untuk menampilkan rincian rekap sebelum pemilihan ditutup (default 20)."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
@@ -146,7 +159,7 @@
     },
     "Voter": {
       "title": "Voter",
-      "description": "Daftar pemilih tetap (siswa, guru, karyawan) beserta status sudah memilih.",
+      "description": "Daftar pemilih tetap (siswa, guru, karyawan) beserta status sudah memilih dan TPS arahan.",
       "type": "object",
       "properties": {
         "voterNumber": {
@@ -188,6 +201,11 @@
           "maxLength": 60,
           "description": "Kelompok jabatan non-siswa (Kepala Sekolah, Guru, Tenaga Kependidikan)."
         },
+        "assignedTpsId": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ID TPS arahan pemilih sesuai kartu undangan (opsional)."
+        },
         "hasVoted": {
           "type": "boolean",
           "description": "Status apakah pemilih sudah menggunakan hak pilihnya."
@@ -220,7 +238,7 @@
     },
     "VoteBallot": {
       "title": "VoteBallot",
-      "description": "Dokumen suara rahasia terpisah dari identitas pemilih (tanpa ID pemilih).",
+      "description": "Dokumen suara rahasia terpisah dari identitas pemilih (tanpa ID pemilih dan tanpa jam presisi).",
       "type": "object",
       "properties": {
         "electionScope": {
@@ -249,10 +267,18 @@
           "pattern": "^[a-zA-Z0-9_\\-]+$",
           "description": "ID paslon PMR yang dipilih."
         },
-        "createdAt": {
+        "tpsId": {
           "type": "string",
-          "format": "date-time",
-          "description": "Waktu pencatatan suara di server."
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "ID TPS meja registrasi tempat pemilih hadir, atau 'Tanpa TPS'."
+        },
+        "voteDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "Tanggal pemungutan suara (YYYY-MM-DD) tanpa waktu presisi demi menjaga kerahasiaan."
         }
       },
       "required": [
@@ -260,7 +286,8 @@
         "osisCandidateId",
         "pramukaCandidateId",
         "pmrCandidateId",
-        "createdAt"
+        "tpsId",
+        "voteDate"
       ]
     },
     "PanitiaUser": {
@@ -304,7 +331,7 @@
     },
     "Attendance": {
       "title": "Attendance",
-      "description": "Catatan kehadiran pemilih di meja registrasi, terpisah dari status memilih dan data suara.",
+      "description": "Catatan kehadiran pemilih di meja registrasi TPS, terpisah dari status memilih dan data suara.",
       "type": "object",
       "properties": {
         "voterNumber": {
@@ -331,6 +358,22 @@
           "enum": ["siswa", "guru", "karyawan"],
           "description": "Kategori warga sekolah."
         },
+        "tpsId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "ID TPS meja registrasi tempat pemilih tercatat hadir."
+        },
+        "assignedTpsId": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ID TPS arahan pemilih pada saat pencatatan kehadiran."
+        },
+        "isDifferentTps": {
+          "type": "boolean",
+          "description": "Penanda apakah pemilih absen di meja TPS yang berbeda dari arahannya."
+        },
         "checkedInAt": {
           "type": "string",
           "format": "date-time",
@@ -346,6 +389,16 @@
           "type": "string",
           "enum": ["manual", "qr"],
           "description": "Metode pencatatan kehadiran (input manual atau scan QR)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan TPS kehadiran oleh admin."
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "UID admin yang mengubah TPS kehadiran."
         }
       },
       "required": [
@@ -353,6 +406,7 @@
         "name",
         "classOrRole",
         "category",
+        "tpsId",
         "checkedInAt",
         "checkedInBy",
         "method"

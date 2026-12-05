@@ -49,6 +49,11 @@ import {
   updateLastNomorPemilihFloor,
   writeVoterLookupsToBatch,
 } from '../../utils/voterLookup';
+import {
+  getEffectiveTpsList,
+  getTpsById,
+  getTpsColorMeta,
+} from '../../utils/tpsUtils';
 import { BulkDeleteVotersModal } from './BulkDeleteVotersModal';
 
 interface AdminVotersSectionProps {
@@ -77,7 +82,10 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
 }) => {
   const [categoryFilter, setCategoryFilter] = useState<'all' | VoterCategory>('all');
   const [classFilter, setClassFilter] = useState<string>('all');
+  const [tpsFilter, setTpsFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
+
+  const tpsList = useMemo(() => getEffectiveTpsList(settings), [settings]);
 
   // Seleksi baris di tabel untuk hapus massal (khusus admin)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
@@ -92,6 +100,7 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
   const [classOrRole, setClassOrRole] = useState('');
   const [category, setCategory] = useState<VoterCategory>('siswa');
   const [jabatanKelompok, setJabatanKelompok] = useState<NonStudentGroup>('Guru');
+  const [assignedTpsId, setAssignedTpsId] = useState<string>('');
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -133,9 +142,16 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
     const filtered = baseList
       .filter((v) => (categoryFilter === 'all' ? true : v.category === categoryFilter))
       .filter((v) => (classFilter === 'all' ? true : v.classOrRole === classFilter))
+      .filter((v) => {
+        if (tpsFilter === 'all') return true;
+        if (tpsFilter === 'unassigned') {
+          return !v.assignedTpsId || !getTpsById(v.assignedTpsId, tpsList);
+        }
+        return v.assignedTpsId === tpsFilter;
+      })
       .filter((v) => matchesVoterSearch(v, searchQuery));
     return sortVotersList(filtered);
-  }, [baseList, categoryFilter, classFilter, searchQuery]);
+  }, [baseList, categoryFilter, classFilter, tpsFilter, tpsList, searchQuery]);
 
   const allFilteredSelected = useMemo(() => {
     if (filteredVoters.length === 0) return false;
@@ -185,6 +201,7 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
     setClassOrRole('');
     setCategory('siswa');
     setJabatanKelompok('Guru');
+    setAssignedTpsId('');
     setFormError(null);
     setIsFormOpen(true);
   };
@@ -200,6 +217,7 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
       (inferJabatanKelompok(v.category, v.classOrRole, v.jabatanKelompok) as NonStudentGroup) ||
         (v.category === 'karyawan' ? 'Tenaga Kependidikan' : 'Guru')
     );
+    setAssignedTpsId(v.assignedTpsId || '');
     setFormError(null);
     setIsFormOpen(true);
   };
@@ -249,6 +267,8 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
       try {
         const batch = writeBatch(db);
         const canonicalId = editingVoter ? editingVoter.id : sanitizedNisn;
+        const cleanAssignedTpsId =
+          assignedTpsId && getTpsById(assignedTpsId, tpsList) ? assignedTpsId : '';
         const nextVoter: Voter = {
           id: canonicalId,
           voterNumber: canonicalId,
@@ -258,6 +278,7 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
           nomorPemilih: '',
           nipNik: '',
           jabatanKelompok: '',
+          assignedTpsId: cleanAssignedTpsId,
           hasVoted: editingVoter ? editingVoter.hasVoted : false,
           votedAt: editingVoter ? editingVoter.votedAt : null,
         };
@@ -279,6 +300,7 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
             nomorPemilih: '',
             nipNik: '',
             jabatanKelompok: '',
+            assignedTpsId: cleanAssignedTpsId,
             updatedAt: serverTimestamp(),
           });
         } else {
@@ -290,6 +312,7 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
             nomorPemilih: '',
             nipNik: '',
             jabatanKelompok: '',
+            assignedTpsId: cleanAssignedTpsId,
             hasVoted: false,
             votedAt: null,
             createdAt: serverTimestamp(),
@@ -370,6 +393,9 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
         ? editingVoter.id
         : cleanedNipNik || `NS_${normalizedNomor}`;
 
+      const cleanAssignedTpsId =
+        assignedTpsId && getTpsById(assignedTpsId, tpsList) ? assignedTpsId : '';
+
       const nextVoter: Voter = {
         id: canonicalId,
         voterNumber: canonicalId,
@@ -379,6 +405,7 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
         nomorPemilih: normalizedNomor.slice(0, 20),
         nipNik: cleanedNipNik.slice(0, 40),
         jabatanKelompok,
+        assignedTpsId: cleanAssignedTpsId,
         hasVoted: editingVoter ? editingVoter.hasVoted : false,
         votedAt: editingVoter ? editingVoter.votedAt : null,
       };
@@ -400,6 +427,7 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
           nomorPemilih: nextVoter.nomorPemilih,
           nipNik: nextVoter.nipNik,
           jabatanKelompok,
+          assignedTpsId: cleanAssignedTpsId,
           updatedAt: serverTimestamp(),
         });
       } else {
@@ -411,6 +439,7 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
           nomorPemilih: nextVoter.nomorPemilih,
           nipNik: nextVoter.nipNik,
           jabatanKelompok,
+          assignedTpsId: cleanAssignedTpsId,
           hasVoted: false,
           votedAt: null,
           createdAt: serverTimestamp(),
@@ -498,7 +527,7 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
   };
 
   const handleRunCsvImport = async () => {
-    const { validRows, errors } = parseVotersCsv(csvText, voters, nomorFloor);
+    const { validRows, errors } = parseVotersCsv(csvText, voters, nomorFloor, tpsList);
 
     if (validRows.length === 0) {
       setImportFeedback({
@@ -520,6 +549,7 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
             name: row.name,
             classOrRole: row.classOrRole,
             category: row.category,
+            assignedTpsId: row.assignedTpsId || '',
             hasVoted: false,
             votedAt: null,
             createdAt: serverTimestamp(),
@@ -545,6 +575,7 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
             nomorPemilih: row.nomorPemilih,
             nipNik: row.nipNik,
             jabatanKelompok: row.jabatanKelompok,
+            assignedTpsId: row.assignedTpsId || '',
             hasVoted: false,
             votedAt: null,
           });
@@ -660,6 +691,21 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
                 </option>
               ))}
             </select>
+
+            <select
+              value={tpsFilter}
+              onChange={(e) => setTpsFilter(e.target.value)}
+              aria-label="Filter TPS Arahan"
+              className="px-3 py-2 rounded-xl bg-[#0f172a] border border-slate-700 text-xs font-semibold text-slate-200 outline-none"
+            >
+              <option value="all">Semua TPS Arahan</option>
+              {tpsList.map((tps) => (
+                <option key={tps.id} value={tps.id}>
+                  {tps.name}
+                </option>
+              ))}
+              <option value="unassigned">Belum Diatur TPS</option>
+            </select>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -668,7 +714,8 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
               onClick={() =>
                 exportVotersToCsv(
                   filteredVoters,
-                  `${onlyNotVoted ? 'belum-memilih' : 'data-pemilih'}-smpn1-tambak.csv`
+                  `${onlyNotVoted ? 'belum-memilih' : 'data-pemilih'}-smpn1-tambak.csv`,
+                  tpsList
                 )
               }
               className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
@@ -795,6 +842,7 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
                   <th className="px-4 py-3.5">Nama Lengkap</th>
                   <th className="px-4 py-3.5">Jabatan / Kelompok</th>
                   <th className="px-4 py-3.5">Kategori</th>
+                  <th className="px-4 py-3.5">TPS Arahan</th>
                   <th className="px-4 py-3.5">Status</th>
                   {!onlyNotVoted && <th className="px-4 py-3.5 text-right">Aksi</th>}
                 </tr>
@@ -806,6 +854,7 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
                   const groupLabel = isStudent
                     ? ''
                     : v.jabatanKelompok || inferJabatanKelompok(v.category, v.classOrRole);
+                  const assignedTps = getTpsById(v.assignedTpsId, tpsList);
                   return (
                     <tr
                       key={v.id}
@@ -847,6 +896,24 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
                       </td>
                       <td className="px-4 py-3 text-slate-300">
                         {getCategoryLabel(v.category)}
+                      </td>
+                      <td className="px-4 py-3">
+                        {assignedTps ? (
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg border text-xs font-bold whitespace-nowrap ${
+                              getTpsColorMeta(assignedTps.color).badgeClass
+                            }`}
+                          >
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                getTpsColorMeta(assignedTps.color).dotClass
+                              }`}
+                            />
+                            {assignedTps.name}
+                          </span>
+                        ) : (
+                          <span className="text-xs text-slate-500">—</span>
+                        )}
                       </td>
                       <td className="px-4 py-3">
                         {v.hasVoted ? (
@@ -1045,6 +1112,24 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
                 />
               </div>
 
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  TPS Arahan (Opsional)
+                </label>
+                <select
+                  value={assignedTpsId}
+                  onChange={(e) => setAssignedTpsId(e.target.value)}
+                  className="w-full px-3 py-2.5 rounded-xl bg-[#0f172a] border border-slate-700 text-white text-sm outline-none focus:border-blue-500"
+                >
+                  <option value="">Belum diatur / Fleksibel</option>
+                  {tpsList.map((tps) => (
+                    <option key={tps.id} value={tps.id}>
+                      {tps.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               {formError && (
                 <div className="rounded-xl bg-rose-500/10 border border-rose-500/40 p-3 text-xs text-rose-200">
                   {formError}
@@ -1216,18 +1301,18 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
 
             <div className="rounded-xl bg-[#0f172a] border border-slate-700/80 p-4 text-xs text-slate-300 space-y-2">
               <div>
-                <div className="font-bold text-white">Format CSV Non-Siswa (5 kolom):</div>
+                <div className="font-bold text-white">Format CSV Non-Siswa (5–6 kolom):</div>
                 <code className="block text-emerald-400 mt-0.5">
-                  nomor_pemilih, nip_nik, nama, jabatan, kategori
+                  nomor_pemilih, nip_nik, nama, jabatan, kategori, tps
                 </code>
                 <div className="text-slate-400 mt-0.5">
-                  Kosongkan <code className="text-slate-200">nomor_pemilih</code> untuk penomoran otomatis. Kategori: <code className="text-slate-200">guru</code> atau <code className="text-slate-200">tenaga kependidikan</code>.
+                  Kosongkan <code className="text-slate-200">nomor_pemilih</code> untuk penomoran otomatis. Kolom <code className="text-slate-200">tps</code> opsional (misal: <code className="text-slate-200">TPS 1</code> atau <code className="text-slate-200">1</code>). Kategori: <code className="text-slate-200">guru</code> atau <code className="text-slate-200">tenaga kependidikan</code>.
                 </div>
               </div>
               <div className="pt-2 border-t border-slate-800">
-                <div className="font-bold text-white">Format CSV Siswa (4 kolom):</div>
+                <div className="font-bold text-white">Format CSV Siswa (4–5 kolom):</div>
                 <code className="block text-blue-400 mt-0.5">
-                  NISN, Nama Lengkap, Kelas, siswa
+                  NISN, Nama Lengkap, Kelas, siswa, tps
                 </code>
               </div>
             </div>
@@ -1252,7 +1337,7 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
                 rows={6}
                 value={csvText}
                 onChange={(e) => setCsvText(e.target.value)}
-                placeholder={'nomor_pemilih,nip_nik,nama,jabatan,kategori\n005,198201012009011005,Siti Aminah M.Pd.,Guru Matematika,guru\n,199003112018011004,Agus Salim,Staf Tata Usaha,tenaga kependidikan\n0098877661,Andi Pratama,7B,siswa'}
+                placeholder={'nomor_pemilih,nip_nik,nama,jabatan,kategori,tps\n005,198201012009011005,Siti Aminah M.Pd.,Guru Matematika,guru,TPS 1\n,199003112018011004,Agus Salim,Staf Tata Usaha,tenaga kependidikan,TPS 2\n0098877661,Andi Pratama,7B,siswa,TPS 1'}
                 className="w-full px-3.5 py-2.5 rounded-xl bg-[#0f172a] border border-slate-700 text-white font-mono-num text-xs outline-none focus:border-blue-500"
               />
             </div>
@@ -1313,7 +1398,10 @@ export const AdminVotersSection: React.FC<AdminVotersSectionProps> = ({
           currentUser={currentUser}
           panitiaProfile={panitiaProfile}
           hasActiveTableFilter={
-            categoryFilter !== 'all' || classFilter !== 'all' || searchQuery.trim() !== ''
+            categoryFilter !== 'all' ||
+            classFilter !== 'all' ||
+            tpsFilter !== 'all' ||
+            searchQuery.trim() !== ''
           }
           onClose={() => setIsBulkDeleteOpen(false)}
           onRemoveDeletedFromSelection={(deletedIds) => {

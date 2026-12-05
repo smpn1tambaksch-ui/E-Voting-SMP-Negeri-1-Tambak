@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { db } from '../firebase';
 import { Candidate, ElectionSettings, Organization, Voter } from '../types';
+import { getLocalDateString, normalizeVoteTpsId } from '../utils/tpsUtils';
 import {
   getCategoryLabel,
   getDisplayNipNik,
@@ -503,6 +504,12 @@ export const BoothView: React.FC<BoothViewProps> = ({
           throw new Error('NOT_CHECKED_IN');
         }
 
+        const attendanceTpsId = freshAttendanceSnap.exists()
+          ? normalizeVoteTpsId(
+              freshAttendanceSnap.data({ serverTimestamps: 'estimate' })?.tpsId
+            )
+          : 'Tanpa TPS';
+
         // 1. Kunci status pemilih di koleksi voters
         transaction.update(voterRef, {
           hasVoted: true,
@@ -510,13 +517,14 @@ export const BoothView: React.FC<BoothViewProps> = ({
           updatedAt: serverTimestamp(),
         });
 
-        // 2. Simpan suara di koleksi votes secara terpisah TANPA ID pemilih
+        // 2. Simpan suara di koleksi votes secara terpisah TANPA ID pemilih & TANPA timestamp persis
         transaction.set(voteRef, {
           electionScope: 'smpn1tambak',
           osisCandidateId: osisChoice.id,
           pramukaCandidateId: pramukaChoice.id,
           pmrCandidateId: pmrChoice.id,
-          createdAt: serverTimestamp(),
+          tpsId: attendanceTpsId,
+          voteDate: getLocalDateString(),
         });
       });
 

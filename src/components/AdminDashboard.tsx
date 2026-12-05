@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { User, signOut } from 'firebase/auth';
-import { collection, doc, onSnapshot, query, serverTimestamp, setDoc, where } from 'firebase/firestore';
+import { collection, doc, onSnapshot, query, setDoc, where } from 'firebase/firestore';
 import {
   BarChart3,
   Briefcase,
@@ -27,16 +27,19 @@ import {
   VoteBallot,
   Voter,
 } from '../types';
+import { buildSettingsWritePayload, normalizeVoteTpsId } from '../utils/tpsUtils';
 import { mapVoterDoc, syncMissingVoterLookups } from '../utils/voterLookup';
 import { AnimatedNumber } from './AnimatedNumber';
 import { DriveImage } from './DriveImage';
 import { ErrorBoundary } from './ErrorBoundary';
 import { AdminAttendanceSection } from './admin/AdminAttendanceSection';
 import { AdminCandidatesSection } from './admin/AdminCandidatesSection';
+import { AdminNotVotedSection } from './admin/AdminNotVotedSection';
 import { AdminPanitiaSection } from './admin/AdminPanitiaSection';
 import { AdminQrInvitationSection } from './admin/AdminQrInvitationSection';
 import { AdminQuickCountSection } from './admin/AdminQuickCountSection';
 import { AdminSettingsSection } from './admin/AdminSettingsSection';
+import { AdminTpsSection } from './admin/AdminTpsSection';
 import { AdminVotersSection } from './admin/AdminVotersSection';
 
 interface AdminDashboardProps {
@@ -61,6 +64,7 @@ const MENU_ITEMS: Array<{
   { id: 'belum-memilih', label: 'Belum Memilih', emoji: '📋' },
   { id: 'paslon', label: 'Paslon', emoji: '🧑‍🎓' },
   { id: 'pemilih', label: 'Data Pemilih', emoji: '👥' },
+  { id: 'tps', label: 'TPS', emoji: '📍' },
   { id: 'qr-undangan', label: 'QR Undangan', emoji: '🎫' },
   { id: 'kelola-panitia', label: 'Kelola Akun Panitia', emoji: '🛡️', adminOnly: true },
   { id: 'pengaturan', label: 'Pengaturan', emoji: '⚙️' },
@@ -142,6 +146,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               osisCandidateId: String(data.osisCandidateId || ''),
               pramukaCandidateId: String(data.pramukaCandidateId || ''),
               pmrCandidateId: String(data.pmrCandidateId || ''),
+              tpsId: normalizeVoteTpsId(data.tpsId),
+              voteDate: typeof data.voteDate === 'string' ? data.voteDate : '',
               createdAt: data.createdAt,
             });
           } catch (docErr) {
@@ -170,6 +176,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               name: String(data.name || ''),
               classOrRole: String(data.classOrRole || ''),
               category: data.category,
+              tpsId: typeof data.tpsId === 'string' ? data.tpsId : '',
+              assignedTpsId: typeof data.assignedTpsId === 'string' ? data.assignedTpsId : '',
+              isDifferentTps: Boolean(data.isDifferentTps),
               checkedInAt: data.checkedInAt,
               checkedInBy: String(data.checkedInBy || ''),
               method: data.method === 'qr' ? 'qr' : 'manual',
@@ -220,22 +229,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const handleToggleElection = async () => {
     setTogglingElection(true);
     try {
-      await setDoc(doc(db, 'settings', 'election'), {
-        schoolName: settings.schoolName,
-        schoolLogoUrl: settings.schoolLogoUrl,
-        isElectionOpen: !settings.isElectionOpen,
-        voteTimeoutSeconds: settings.voteTimeoutSeconds,
-        resetAfterSubmitSeconds: settings.resetAfterSubmitSeconds,
-        officerMode: settings.officerMode,
-        showPublicResults: settings.showPublicResults,
-        announcement: settings.announcement,
-        requireAttendanceBeforeVote: settings.requireAttendanceBeforeVote,
-        attendanceResultSeconds: settings.attendanceResultSeconds,
-        attendanceSoundEnabled: settings.attendanceSoundEnabled,
-        lastNomorPemilih:
-          typeof settings.lastNomorPemilih === 'number' ? settings.lastNomorPemilih : 0,
-        updatedAt: serverTimestamp(),
-      });
+      await setDoc(
+        doc(db, 'settings', 'election'),
+        buildSettingsWritePayload(settings, { isElectionOpen: !settings.isElectionOpen })
+      );
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'settings/election');
     } finally {
@@ -601,6 +598,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 candidates={candidates}
                 voters={voters}
                 votes={votes}
+                attendance={attendance}
+                settings={settings}
                 showFullBreakdown={true}
               />
             </ErrorBoundary>
@@ -612,6 +611,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 candidates={candidates}
                 voters={voters}
                 votes={votes}
+                attendance={attendance}
+                settings={settings}
                 showFullBreakdown={true}
               />
             </ErrorBoundary>
@@ -623,6 +624,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 voters={voters}
                 attendance={attendance}
                 schoolName={settings.schoolName}
+                settings={settings}
                 currentUserId={user.uid}
                 isSuperAdmin={panitiaProfile.role === 'admin'}
               />
@@ -631,7 +633,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           {activeTab === 'belum-memilih' && (
             <ErrorBoundary key="belum-memilih" inline sectionName="Belum Memilih">
-              <AdminVotersSection voters={voters} onlyNotVoted={true} settings={settings} />
+              <AdminNotVotedSection voters={voters} settings={settings} />
             </ErrorBoundary>
           )}
 
@@ -655,11 +657,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </ErrorBoundary>
           )}
 
+          {activeTab === 'tps' && (
+            <ErrorBoundary key="tps" inline sectionName="TPS">
+              <AdminTpsSection
+                settings={settings}
+                voters={voters}
+                attendance={attendance}
+              />
+            </ErrorBoundary>
+          )}
+
           {activeTab === 'qr-undangan' && (
             <ErrorBoundary key="qr-undangan" inline sectionName="QR Undangan">
               <AdminQrInvitationSection
                 voters={voters}
                 schoolName={settings.schoolName}
+                settings={settings}
               />
             </ErrorBoundary>
           )}

@@ -3,7 +3,12 @@
  * pembuat inisial placeholder, serta parser/eksporter CSV data pemilih.
  */
 
-import { Voter, VoterCategory } from '../types';
+import { TpsConfig, Voter, VoterCategory } from '../types';
+import {
+  DEFAULT_TPS_LIST,
+  getTpsLabel,
+  resolveTpsIdFromCsvInput,
+} from './tpsUtils';
 import {
   formatNomorPemilih,
   getCategoryLabel,
@@ -79,6 +84,7 @@ export interface ParsedVoterCsvRow {
   nomorPemilih: string;
   nipNik: string;
   jabatanKelompok: string;
+  assignedTpsId: string;
 }
 
 export interface ParsedCsvResult {
@@ -121,15 +127,16 @@ function normalizeCsvCategory(
 
 /**
  * Mem-parsing CSV pemilih:
- * - Format Siswa (4 kolom): NISN, Nama, Kelas, siswa
- * - Format Non-Siswa (5 kolom): nomor_pemilih, nip_nik, nama, jabatan, kategori
+ * - Format Siswa: NISN, Nama, Kelas, siswa [, tps]
+ * - Format Non-Siswa: nomor_pemilih, nip_nik, nama, jabatan, kategori [, tps]
  *   (nomor_pemilih boleh kosong -> otomatis diisi berurutan; nip_nik boleh kosong jika nomor_pemilih diisi).
- * - Mendukung juga format lama 4 kolom untuk guru/tenaga kependidikan.
+ * - Kolom tps bersifat opsional (misal: "TPS 1", "1", "tps_1").
  */
 export function parseVotersCsv(
   csvText: string,
   existingVoters: Voter[],
-  minFloorNomor = 0
+  minFloorNomor = 0,
+  tpsList: TpsConfig[] = DEFAULT_TPS_LIST
 ): ParsedCsvResult {
   const lines = csvText
     .split(/\r?\n/)
@@ -161,6 +168,21 @@ export function parseVotersCsv(
 
   let headerIsFiveColNonStudent = false;
 
+  const parseTpsColumn = (rawTps: string, lineNum: number): { ok: boolean; tpsId: string } => {
+    const trimmed = (rawTps || '').trim();
+    if (!trimmed || trimmed === '—' || trimmed === '-') {
+      return { ok: true, tpsId: '' };
+    }
+    const resolved = resolveTpsIdFromCsvInput(trimmed, tpsList);
+    if (!resolved) {
+      errors.push(
+        `Baris ${lineNum}: TPS "${trimmed}" tidak ditemukan (gunakan misal: TPS 1 atau 1).`
+      );
+      return { ok: false, tpsId: '' };
+    }
+    return { ok: true, tpsId: resolved };
+  };
+
   lines.forEach((line, index) => {
     const separator = line.includes(';') && !line.includes(',') ? ';' : ',';
     const cols = line.split(separator).map((c) => c.trim().replace(/^["']|["']$/g, ''));
@@ -185,14 +207,29 @@ export function parseVotersCsv(
       }
     }
 
-    const isFiveCol = cols.length >= 5 || (headerIsFiveColNonStudent && cols.length >= 4);
+    // Cek apakah baris ini berformat 4 kolom + kolom ke-5 opsional tps
+    const fourColCatCheck =
+      cols.length >= 4 ? normalizeCsvCategory(cols[3] || '', cols[2] || '') : null;
+    const fiveColCatCheck =
+      cols.length >= 5 ? normalizeCsvCategory(cols[4] || '', cols[3] || '') : null;
 
-    if (isFiveCol) {
+    const treatAsFourColPlusTps =
+      !headerIsFiveColNonStudent &&
+      cols.length === 5 &&
+      Boolean(fourColCatCheck) &&
+      !fiveColCatCheck;
+
+    const isFivePlusCol =
+      !treatAsFourColPlusTps &&
+      (cols.length >= 5 || (headerIsFiveColNonStudent && cols.length >= 4));
+
+    if (isFivePlusCol) {
       const rawNomor = cols[0] || '';
       const rawNipNik = cols[1] || '';
       const name = (cols[2] || '').trim();
       const classOrRole = (cols[3] || '').trim();
       const rawCat = cols[4] || '';
+      const rawTps = cols[5] || '';
 
       if (!name || !classOrRole) {
         errors.push(`Baris ${index + 1}: Nama atau Jabatan tidak boleh kosong.`);
@@ -206,6 +243,9 @@ export function parseVotersCsv(
         );
         return;
       }
+
+      const tpsRes = parseTpsColumn(rawTps, index + 1);
+      if (!tpsRes.ok) return;
 
       if (catParsed.category === 'siswa') {
         const nisn = sanitizeVoterId(rawNipNik || rawNomor);
@@ -226,11 +266,12 @@ export function parseVotersCsv(
           nomorPemilih: '',
           nipNik: '',
           jabatanKelompok: '',
+          assignedTpsId: tpsRes.tpsId,
         });
         return;
       }
 
-      // Non-siswa (5 kolom: nomor_pemilih, nip_nik, nama, jabatan, kategori)
+      // Non-siswa (5/6 kolom: nomor_pemilih, nip_nik, nama, jabatan, kategori [, tps])
       const cleanedNipNik = sanitizeIdentityId(rawNipNik.replace(/[^a-zA-Z0-9]/g, ''));
       let nomorPemilih = '';
       if (rawNomor.trim()) {
@@ -288,6 +329,7 @@ export function parseVotersCsv(
         nomorPemilih,
         nipNik: cleanedNipNik.slice(0, 40),
         jabatanKelompok,
+        assignedTpsId: tpsRes.tpsId,
       });
 
       if (!nomorPemilih) {
@@ -296,7 +338,7 @@ export function parseVotersCsv(
       return;
     }
 
-    // Format 4 kolom: NISN/NIP/NIK, Nama, Kelas/Jabatan, Kategori
+    // Format 4 kolom (+ opsional kolom ke-5 tps): NISN/NIP/NIK, Nama, Kelas/Jabatan, Kategori [, tps]
     if (cols.length < 4) {
       errors.push(
         `Baris ${index + 1}: kolom kurang (gunakan format 4 kolom untuk siswa atau 5 kolom nomor_pemilih, nip_nik, nama, jabatan, kategori).`
@@ -309,6 +351,7 @@ export function parseVotersCsv(
     const name = cols[1];
     const classOrRole = cols[2];
     const rawCat = cols[3];
+    const rawTps = cols[4] || '';
 
     if (!voterNumber) {
       errors.push(`Baris ${index + 1}: NISN/NIP/NIK tidak valid ("${rawId}").`);
@@ -327,6 +370,9 @@ export function parseVotersCsv(
       );
       return;
     }
+
+    const tpsRes = parseTpsColumn(rawTps, index + 1);
+    if (!tpsRes.ok) return;
 
     if (
       seenIdsInCsv.has(voterNumber) ||
@@ -352,6 +398,7 @@ export function parseVotersCsv(
       jabatanKelompok: isNonStudent
         ? inferJabatanKelompok(catParsed.category, classOrRole, catParsed.groupHint)
         : '',
+      assignedTpsId: tpsRes.tpsId,
     });
 
     if (isNonStudent) {
@@ -384,7 +431,11 @@ export function parseVotersCsv(
  * Mengunduh daftar pemilih sebagai file CSV (UTF-8 BOM agar rapi di Excel).
  * Menyertakan kolom Nomor Pemilih dan mengurutkan non-siswa berdasarkan Nomor Pemilih.
  */
-export function exportVotersToCsv(voters: Voter[], filename: string): void {
+export function exportVotersToCsv(
+  voters: Voter[],
+  filename: string,
+  tpsList: TpsConfig[] = DEFAULT_TPS_LIST
+): void {
   const sorted = sortVotersList(voters);
   const escapeCell = (val: string) => `"${val.replace(/"/g, '""')}"`;
   const header = [
@@ -394,6 +445,7 @@ export function exportVotersToCsv(voters: Voter[], filename: string): void {
     'Jabatan/Kelas',
     'Kelompok',
     'Kategori',
+    'TPS Arahan',
     'Status Memilih',
   ];
   const rows = sorted.map((v) => {
@@ -402,6 +454,7 @@ export function exportVotersToCsv(voters: Voter[], filename: string): void {
       v.category === 'siswa'
         ? v.classOrRole
         : v.jabatanKelompok || inferJabatanKelompok(v.category, v.classOrRole);
+    const tpsText = v.assignedTpsId ? getTpsLabel(v.assignedTpsId, tpsList) : 'Belum diatur';
     return [
       escapeCell(v.category === 'siswa' ? '' : v.nomorPemilih || ''),
       escapeCell(nipOrNisn),
@@ -409,6 +462,7 @@ export function exportVotersToCsv(voters: Voter[], filename: string): void {
       escapeCell(v.classOrRole),
       escapeCell(groupText),
       escapeCell(getCategoryLabel(v.category)),
+      escapeCell(tpsText),
       escapeCell(v.hasVoted ? 'Sudah Memilih' : 'Belum Memilih'),
     ];
   });
@@ -428,13 +482,17 @@ export function exportVotersToCsv(voters: Voter[], filename: string): void {
 
 /**
  * Mengunduh backup data pemilih dalam format persis seperti format Impor CSV
- * (nomor_pemilih, nip_nik, nama, jabatan, kategori) sehingga dapat langsung diimpor ulang
+ * (nomor_pemilih, nip_nik, nama, jabatan, kategori, tps) sehingga dapat langsung diimpor ulang
  * bila diperlukan pemulihan data tanpa mengubah Nomor Pemilih maupun NISN/NIP/NIK.
  */
-export function exportBackupVotersCsv(voters: Voter[], filename: string): void {
+export function exportBackupVotersCsv(
+  voters: Voter[],
+  filename: string,
+  tpsList: TpsConfig[] = DEFAULT_TPS_LIST
+): void {
   const sorted = sortVotersList(voters);
   const escapeCell = (val: string) => `"${val.replace(/"/g, '""')}"`;
-  const header = ['nomor_pemilih', 'nip_nik', 'nama', 'jabatan', 'kategori'];
+  const header = ['nomor_pemilih', 'nip_nik', 'nama', 'jabatan', 'kategori', 'tps'];
 
   const rows = sorted.map((v) => {
     const isStudent = v.category === 'siswa';
@@ -448,6 +506,7 @@ export function exportBackupVotersCsv(voters: Voter[], filename: string): void {
       else if (v.category === 'karyawan') kategoriCol = 'tenaga kependidikan';
       else kategoriCol = 'guru';
     }
+    const tpsCol = v.assignedTpsId ? getTpsLabel(v.assignedTpsId, tpsList) : '';
 
     return [
       escapeCell(nomorCol),
@@ -455,6 +514,7 @@ export function exportBackupVotersCsv(voters: Voter[], filename: string): void {
       escapeCell(v.name),
       escapeCell(v.classOrRole),
       escapeCell(kategoriCol),
+      escapeCell(tpsCol),
     ];
   });
 

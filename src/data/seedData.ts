@@ -18,6 +18,7 @@ import {
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import { DEFAULT_SETTINGS, Organization, Voter, VoterCategory } from '../types';
+import { buildSettingsWritePayload } from '../utils/tpsUtils';
 import { getKeysForVoter, writeVoterLookupsToBatch } from '../utils/voterLookup';
 
 interface DummyVoter {
@@ -28,6 +29,7 @@ interface DummyVoter {
   nomorPemilih?: string;
   nipNik?: string;
   jabatanKelompok?: string;
+  assignedTpsId?: string;
 }
 
 interface DummyCandidate {
@@ -42,11 +44,11 @@ interface DummyCandidate {
 }
 
 export const DUMMY_VOTERS: DummyVoter[] = [
-  { voterNumber: '0091234501', name: 'Ahmad Fauzi Pratama', classOrRole: '9A', category: 'siswa' },
-  { voterNumber: '0091234502', name: 'Siti Nur Aisyah', classOrRole: '9B', category: 'siswa' },
-  { voterNumber: '0091234503', name: 'Dimas Aditya Saputra', classOrRole: '8A', category: 'siswa' },
-  { voterNumber: '0091234504', name: 'Nabila Putri Rahmawati', classOrRole: '8B', category: 'siswa' },
-  { voterNumber: '0091234505', name: 'Rizky Maulana Hakim', classOrRole: '7A', category: 'siswa' },
+  { voterNumber: '0091234501', name: 'Ahmad Fauzi Pratama', classOrRole: '9A', category: 'siswa', assignedTpsId: 'tps_3' },
+  { voterNumber: '0091234502', name: 'Siti Nur Aisyah', classOrRole: '9B', category: 'siswa', assignedTpsId: 'tps_3' },
+  { voterNumber: '0091234503', name: 'Dimas Aditya Saputra', classOrRole: '8A', category: 'siswa', assignedTpsId: 'tps_2' },
+  { voterNumber: '0091234504', name: 'Nabila Putri Rahmawati', classOrRole: '8B', category: 'siswa', assignedTpsId: 'tps_2' },
+  { voterNumber: '0091234505', name: 'Rizky Maulana Hakim', classOrRole: '7A', category: 'siswa', assignedTpsId: 'tps_1' },
   {
     voterNumber: '197004101995121001',
     nipNik: '197004101995121001',
@@ -55,6 +57,7 @@ export const DUMMY_VOTERS: DummyVoter[] = [
     classOrRole: 'Kepala Sekolah',
     jabatanKelompok: 'Kepala Sekolah',
     category: 'guru',
+    assignedTpsId: 'tps_1',
   },
   {
     voterNumber: '198405122010011001',
@@ -64,6 +67,7 @@ export const DUMMY_VOTERS: DummyVoter[] = [
     classOrRole: 'Guru IPA',
     jabatanKelompok: 'Guru',
     category: 'guru',
+    assignedTpsId: 'tps_1',
   },
   {
     voterNumber: '198811232015022002',
@@ -73,6 +77,7 @@ export const DUMMY_VOTERS: DummyVoter[] = [
     classOrRole: 'Guru Bahasa Indonesia',
     jabatanKelompok: 'Guru',
     category: 'guru',
+    assignedTpsId: 'tps_1',
   },
   {
     voterNumber: '199203152019031003',
@@ -82,6 +87,7 @@ export const DUMMY_VOTERS: DummyVoter[] = [
     classOrRole: 'Staf Tata Usaha',
     jabatanKelompok: 'Tenaga Kependidikan',
     category: 'karyawan',
+    assignedTpsId: 'tps_2',
   },
 ];
 
@@ -250,13 +256,14 @@ export async function resetDummyData(
       ? String(currentLogo || '').trim().slice(0, 500)
       : '';
 
-    seedBatch.set(doc(db, 'settings', 'election'), {
-      ...DEFAULT_SETTINGS,
-      schoolLogoUrl: safeLogo,
-      isElectionOpen: preserveLogoAndOpen ? Boolean(currentOpen) : false,
-      lastNomorPemilih: 4,
-      updatedAt: serverTimestamp(),
-    });
+    seedBatch.set(
+      doc(db, 'settings', 'election'),
+      buildSettingsWritePayload(DEFAULT_SETTINGS, {
+        schoolLogoUrl: safeLogo,
+        isElectionOpen: preserveLogoAndOpen ? Boolean(currentOpen) : false,
+        lastNomorPemilih: 4,
+      })
+    );
     opCount += 1;
 
     for (const c of DUMMY_CANDIDATES) {
@@ -299,6 +306,7 @@ export async function resetDummyData(
         name: v.name,
         classOrRole: v.classOrRole,
         category: v.category,
+        assignedTpsId: v.assignedTpsId || '',
         hasVoted: false,
         votedAt: null,
         createdAt: serverTimestamp(),
@@ -323,11 +331,15 @@ export async function resetDummyData(
       const sampleVoters = [DUMMY_VOTERS[0], DUMMY_VOTERS[1], DUMMY_VOTERS[5]];
       const attBatch = writeBatch(db);
       sampleVoters.forEach((sv, idx) => {
+        const deskTpsId = sv.assignedTpsId || 'tps_1';
         attBatch.set(doc(db, 'attendance', sv.voterNumber), {
           voterNumber: sv.voterNumber,
           name: sv.name,
           classOrRole: sv.classOrRole,
           category: sv.category,
+          tpsId: deskTpsId,
+          assignedTpsId: sv.assignedTpsId || '',
+          isDifferentTps: false,
           checkedInAt: serverTimestamp(),
           checkedInBy: uid,
           method: idx === 1 ? 'manual' : 'qr',

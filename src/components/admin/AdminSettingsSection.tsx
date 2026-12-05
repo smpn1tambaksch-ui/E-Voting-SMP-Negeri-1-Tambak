@@ -35,6 +35,7 @@ import {
   DEFAULT_SETTINGS,
   ElectionSettings,
   PanitiaUser,
+  TpsEnforcementMode,
   VoteBallot,
   Voter,
 } from '../../types';
@@ -48,6 +49,11 @@ import {
   isValidFirestoreTimestamp,
   timestampToMillis,
 } from '../../utils/timestamp';
+import {
+  buildSettingsWritePayload,
+  getEffectiveTpsList,
+  normalizeTpsList,
+} from '../../utils/tpsUtils';
 import { mapVoterDoc } from '../../utils/voterLookup';
 import { DriveImage } from '../DriveImage';
 
@@ -133,6 +139,14 @@ export const AdminSettingsSection: React.FC<AdminSettingsSectionProps> = ({
     typeof settings?.attendanceSoundEnabled === 'boolean'
       ? settings.attendanceSoundEnabled
       : DEFAULT_SETTINGS.attendanceSoundEnabled
+  );
+  const [tpsEnforcementMode, setTpsEnforcementMode] = useState<TpsEnforcementMode>(
+    settings?.tpsEnforcementMode === 'strict' ? 'strict' : 'warning'
+  );
+  const [tpsMinVotesDisplay, setTpsMinVotesDisplay] = useState<number>(
+    typeof settings?.tpsMinVotesDisplay === 'number'
+      ? settings.tpsMinVotesDisplay
+      : DEFAULT_SETTINGS.tpsMinVotesDisplay ?? 20
   );
 
   const [logoStatus, setLogoStatus] = useState<'empty' | 'loaded' | 'error'>(
@@ -234,24 +248,29 @@ export const AdminSettingsSection: React.FC<AdminSettingsSectionProps> = ({
       30,
       Math.max(2, Math.trunc(attendanceResultSeconds || 4))
     );
+    const safeMinVotes = Math.min(
+      1000,
+      Math.max(0, Math.trunc(Number.isFinite(tpsMinVotesDisplay) ? tpsMinVotesDisplay : 20))
+    );
 
     try {
-      await setDoc(doc(db, 'settings', 'election'), {
-        schoolName: (schoolName.trim() || 'SMP Negeri 1 Tambak').slice(0, 120),
-        schoolLogoUrl: schoolLogoUrl.trim().slice(0, 500),
-        isElectionOpen: settings.isElectionOpen,
-        voteTimeoutSeconds: safeVoteTimeout,
-        resetAfterSubmitSeconds: safeResetSec,
-        officerMode,
-        showPublicResults,
-        announcement: announcement.trim().slice(0, 300),
-        requireAttendanceBeforeVote,
-        attendanceResultSeconds: safeAttendanceResultSec,
-        attendanceSoundEnabled,
-        lastNomorPemilih:
-          typeof settings.lastNomorPemilih === 'number' ? settings.lastNomorPemilih : 0,
-        updatedAt: serverTimestamp(),
-      });
+      await setDoc(
+        doc(db, 'settings', 'election'),
+        buildSettingsWritePayload(settings, {
+          schoolName: (schoolName.trim() || 'SMP Negeri 1 Tambak').slice(0, 120),
+          schoolLogoUrl: schoolLogoUrl.trim().slice(0, 500),
+          voteTimeoutSeconds: safeVoteTimeout,
+          resetAfterSubmitSeconds: safeResetSec,
+          officerMode,
+          showPublicResults,
+          announcement: announcement.trim().slice(0, 300),
+          requireAttendanceBeforeVote,
+          attendanceResultSeconds: safeAttendanceResultSec,
+          attendanceSoundEnabled,
+          tpsEnforcementMode,
+          tpsMinVotesDisplay: safeMinVotes,
+        })
+      );
       setSaveMessage('Pengaturan tersimpan dan langsung berlaku realtime di semua perangkat.');
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, 'settings/election');
@@ -301,6 +320,13 @@ export const AdminSettingsSection: React.FC<AdminSettingsSectionProps> = ({
                 : DEFAULT_SETTINGS.attendanceSoundEnabled,
             lastNomorPemilih:
               typeof sData?.lastNomorPemilih === 'number' ? sData.lastNomorPemilih : 0,
+            tpsList: normalizeTpsList(sData?.tpsList),
+            tpsEnforcementMode:
+              sData?.tpsEnforcementMode === 'strict' ? 'strict' : 'warning',
+            tpsMinVotesDisplay:
+              typeof sData?.tpsMinVotesDisplay === 'number'
+                ? Math.min(1000, Math.max(0, Math.trunc(sData.tpsMinVotesDisplay)))
+                : DEFAULT_SETTINGS.tpsMinVotesDisplay ?? 20,
             updatedAt: serverTimestamp(),
           });
           fixedCount += 1;
@@ -476,6 +502,9 @@ export const AdminSettingsSection: React.FC<AdminSettingsSectionProps> = ({
               data.category === 'guru' || data.category === 'karyawan'
                 ? data.category
                 : 'siswa',
+            tpsId: typeof data.tpsId === 'string' ? data.tpsId : '',
+            assignedTpsId: typeof data.assignedTpsId === 'string' ? data.assignedTpsId : '',
+            isDifferentTps: Boolean(data.isDifferentTps),
             checkedInAt: data.checkedInAt,
             checkedInBy: String(data.checkedInBy || ''),
             method: data.method === 'qr' ? 'qr' : 'manual',
@@ -500,7 +529,8 @@ export const AdminSettingsSection: React.FC<AdminSettingsSectionProps> = ({
         await new Promise((r) => setTimeout(r, 250));
         exportAttendanceToCsv(
           freshAttendanceRows,
-          `cadangan-daftar-hadir-${stamp}.csv`
+          `cadangan-daftar-hadir-${stamp}.csv`,
+          getEffectiveTpsList(settings)
         );
       } catch (backupErr) {
         const msg = backupErr instanceof Error ? backupErr.message : String(backupErr);
@@ -892,6 +922,48 @@ export const AdminSettingsSection: React.FC<AdminSettingsSectionProps> = ({
               />
               <p className="text-[11px] text-slate-400 mt-1">
                 Default 4 detik sebelum kartu hasil otomatis hilang.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
+            <div className="p-4 rounded-xl bg-[#0f172a] border border-slate-700/80 space-y-2">
+              <label className="block text-xs font-semibold text-slate-300">
+                Mode Validasi Meja TPS (/absen)
+              </label>
+              <select
+                value={tpsEnforcementMode}
+                onChange={(e) =>
+                  setTpsEnforcementMode(e.target.value === 'strict' ? 'strict' : 'warning')
+                }
+                className="w-full px-3 py-2 rounded-lg bg-[#1e293b] border border-slate-700 text-white text-sm font-semibold outline-none focus:border-blue-500"
+              >
+                <option value="warning">Peringatan (Default — Bisa tetap dicatat)</option>
+                <option value="strict">Wajib (Tolak jika beda TPS arahan)</option>
+              </select>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Menentukan tindakan saat pemilih datang ke meja TPS yang berbeda dengan TPS arahan.
+              </p>
+            </div>
+
+            <div className="p-4 rounded-xl bg-[#0f172a] border border-slate-700/80 space-y-2">
+              <label
+                htmlFor="tps-min-votes-display"
+                className="block text-xs font-semibold text-slate-300"
+              >
+                Batas minimum pemilih per TPS untuk tampilan rekap
+              </label>
+              <input
+                id="tps-min-votes-display"
+                type="number"
+                min={0}
+                max={1000}
+                value={tpsMinVotesDisplay}
+                onChange={(e) => setTpsMinVotesDisplay(Number(e.target.value))}
+                className="w-full px-3 py-2 rounded-lg bg-[#1e293b] border border-slate-700 text-white font-mono-num text-sm outline-none focus:border-blue-500"
+              />
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Default 20. Selama pemilihan berlangsung, TPS dengan suara masuk kurang dari batas ini disembunyikan rincian paslonnya demi menjaga rahasia suara.
               </p>
             </div>
           </div>

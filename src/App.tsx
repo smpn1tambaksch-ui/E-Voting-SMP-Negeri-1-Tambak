@@ -20,6 +20,7 @@ import { PublicResultsView } from './components/PublicResultsView';
 import { AdminLoginView } from './components/AdminLoginView';
 import { AdminDashboard } from './components/AdminDashboard';
 import { AttendanceDeskView } from './components/AttendanceDeskView';
+import { normalizeTpsList } from './utils/tpsUtils';
 
 const BOOTSTRAP_ADMIN_EMAIL = 'smpn1tambak.sch@gmail.com';
 
@@ -192,6 +193,13 @@ function AppContent() {
                 typeof data.lastNomorPemilih === 'number'
                   ? data.lastNomorPemilih
                   : 0,
+              tpsList: normalizeTpsList(data.tpsList),
+              tpsEnforcementMode:
+                data.tpsEnforcementMode === 'strict' ? 'strict' : 'warning',
+              tpsMinVotesDisplay:
+                typeof data.tpsMinVotesDisplay === 'number'
+                  ? data.tpsMinVotesDisplay
+                  : DEFAULT_SETTINGS.tpsMinVotesDisplay,
               updatedAt: data.updatedAt,
             });
           } catch (docErr) {

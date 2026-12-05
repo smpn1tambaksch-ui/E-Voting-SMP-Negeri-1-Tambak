@@ -19,6 +19,7 @@ import {
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import { ElectionSettings, NonStudentGroup, Voter, VoterCategory } from '../types';
+import { buildSettingsWritePayload } from './tpsUtils';
 
 export const CATEGORY_LABELS: Record<VoterCategory, string> = {
   siswa: 'Siswa',
@@ -155,7 +156,15 @@ export function mapVoterDoc(id: string, data: DocumentData): Voter {
     nomorPemilih: category === 'siswa' ? '' : rawNomor,
     nipNik: derivedNipNik,
     jabatanKelompok,
+    assignedTpsId:
+      typeof data.assignedTpsId === 'string' ? data.assignedTpsId.trim() : '',
     hasVoted: Boolean(data.hasVoted),
+    hasVotedOsis:
+      typeof data.hasVotedOsis === 'boolean' ? data.hasVotedOsis : undefined,
+    hasVotedPramuka:
+      typeof data.hasVotedPramuka === 'boolean' ? data.hasVotedPramuka : undefined,
+    hasVotedPmr:
+      typeof data.hasVotedPmr === 'boolean' ? data.hasVotedPmr : undefined,
     votedAt: data.votedAt ?? null,
     createdAt: data.createdAt,
     updatedAt: data.updatedAt,
@@ -332,30 +341,10 @@ export async function updateLastNomorPemilihFloor(
   const safeCandidate = Math.min(999999, Math.max(0, Math.trunc(candidateFloor)));
   if (safeCandidate <= currentFloor) return;
 
-  await setDoc(doc(db, 'settings', 'election'), {
-    schoolName: (settings.schoolName || 'SMP Negeri 1 Tambak').slice(0, 120),
-    schoolLogoUrl: (settings.schoolLogoUrl || '').slice(0, 500),
-    isElectionOpen: Boolean(settings.isElectionOpen),
-    voteTimeoutSeconds: Math.min(600, Math.max(15, Math.trunc(settings.voteTimeoutSeconds || 90))),
-    resetAfterSubmitSeconds: Math.min(60, Math.max(1, Math.trunc(settings.resetAfterSubmitSeconds || 3))),
-    officerMode: Boolean(settings.officerMode),
-    showPublicResults: Boolean(settings.showPublicResults),
-    announcement: (settings.announcement || '').slice(0, 300),
-    requireAttendanceBeforeVote:
-      typeof settings.requireAttendanceBeforeVote === 'boolean'
-        ? settings.requireAttendanceBeforeVote
-        : true,
-    attendanceResultSeconds: Math.min(
-      30,
-      Math.max(2, Math.trunc(settings.attendanceResultSeconds || 4))
-    ),
-    attendanceSoundEnabled:
-      typeof settings.attendanceSoundEnabled === 'boolean'
-        ? settings.attendanceSoundEnabled
-        : true,
-    lastNomorPemilih: safeCandidate,
-    updatedAt: serverTimestamp(),
-  });
+  await setDoc(
+    doc(db, 'settings', 'election'),
+    buildSettingsWritePayload(settings, { lastNomorPemilih: safeCandidate })
+  );
 }
 
 /**

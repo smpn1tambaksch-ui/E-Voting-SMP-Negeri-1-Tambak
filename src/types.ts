@@ -15,6 +15,16 @@ export type NonStudentGroup =
 
 export type PanitiaRole = 'admin' | 'panitia';
 
+export type TpsColorKey = 'blue' | 'emerald' | 'amber' | 'purple' | 'rose' | 'cyan';
+
+export type TpsEnforcementMode = 'warning' | 'strict';
+
+export interface TpsConfig {
+  id: string;
+  name: string;
+  color: TpsColorKey;
+}
+
 export interface PanitiaUser {
   id: string; // Sama dengan Firebase Auth UID
   email: string;
@@ -33,9 +43,14 @@ export interface AttendanceRecord {
   name: string;
   classOrRole: string;
   category: VoterCategory;
+  tpsId?: string;
+  assignedTpsId?: string;
+  isDifferentTps?: boolean;
   checkedInAt?: unknown;
   checkedInBy: string;
   method: AttendanceMethod;
+  updatedAt?: unknown;
+  updatedBy?: string;
 }
 
 export interface ElectionSettings {
@@ -51,6 +66,9 @@ export interface ElectionSettings {
   attendanceResultSeconds: number;
   attendanceSoundEnabled: boolean;
   lastNomorPemilih?: number;
+  tpsList?: TpsConfig[];
+  tpsEnforcementMode?: TpsEnforcementMode;
+  tpsMinVotesDisplay?: number;
   updatedAt?: unknown;
 }
 
@@ -76,7 +94,11 @@ export interface Voter {
   nomorPemilih?: string; // Hanya untuk non-siswa (format 001, 002, dst; siswa kosong)
   nipNik?: string; // NIP/NIK untuk non-siswa (opsional jika hanya memakai nomor pemilih)
   jabatanKelompok?: string; // Kepala Sekolah / Guru / Tenaga Kependidikan
+  assignedTpsId?: string; // ID TPS arahan pemilih (opsional)
   hasVoted: boolean;
+  hasVotedOsis?: boolean;
+  hasVotedPramuka?: boolean;
+  hasVotedPmr?: boolean;
   votedAt: unknown | null;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -88,7 +110,9 @@ export interface VoteBallot {
   osisCandidateId: string;
   pramukaCandidateId: string;
   pmrCandidateId: string;
-  createdAt?: unknown;
+  tpsId?: string;
+  voteDate?: string; // Format YYYY-MM-DD (tanpa timestamp persis)
+  createdAt?: unknown; // Hanya untuk kompatibilitas pembacaan data lama sebelum fitur TPS
 }
 
 export interface AuditLogEntry {
@@ -115,9 +139,16 @@ export type AdminMenuTab =
   | 'belum-memilih'
   | 'paslon'
   | 'pemilih'
+  | 'tps'
   | 'qr-undangan'
   | 'kelola-panitia'
   | 'pengaturan';
+
+export const DEFAULT_TPS_CONFIG_LIST: TpsConfig[] = [
+  { id: 'tps_1', name: 'TPS 1', color: 'blue' },
+  { id: 'tps_2', name: 'TPS 2', color: 'emerald' },
+  { id: 'tps_3', name: 'TPS 3', color: 'amber' },
+];
 
 export const DEFAULT_SETTINGS: ElectionSettings = {
   schoolName: 'SMP Negeri 1 Tambak',
@@ -132,4 +163,7 @@ export const DEFAULT_SETTINGS: ElectionSettings = {
   attendanceResultSeconds: 4,
   attendanceSoundEnabled: true,
   lastNomorPemilih: 0,
+  tpsList: DEFAULT_TPS_CONFIG_LIST,
+  tpsEnforcementMode: 'warning',
+  tpsMinVotesDisplay: 20,
 };

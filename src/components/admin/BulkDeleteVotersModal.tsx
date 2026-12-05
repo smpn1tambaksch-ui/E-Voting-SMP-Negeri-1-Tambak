@@ -31,6 +31,7 @@ import {
   VoterCategory,
 } from '../../types';
 import { exportBackupVotersCsv } from '../../utils/driveImage';
+import { getEffectiveTpsList } from '../../utils/tpsUtils';
 import {
   deleteVoterLookupsFromBatch,
   getCategoryLabel,
@@ -302,7 +303,11 @@ export const BulkDeleteVotersModal: React.FC<BulkDeleteVotersModalProps> = ({
     if (!isRetryRun && downloadBackup && listToDelete.length > 0) {
       setProgressStatusText('Mengunduh file backup CSV sebelum menghapus...');
       const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
-      exportBackupVotersCsv(listToDelete, `backup-pemilih-sebelum-hapus-${stamp}.csv`);
+      exportBackupVotersCsv(
+        listToDelete,
+        `backup-pemilih-sebelum-hapus-${stamp}.csv`,
+        getEffectiveTpsList(settings)
+      );
       didBackup = true;
       setBackupWasDownloaded(true);
       await new Promise((r) => setTimeout(r, 300));

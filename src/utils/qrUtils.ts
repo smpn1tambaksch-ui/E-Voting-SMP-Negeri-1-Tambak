@@ -4,7 +4,20 @@
  */
 
 import QRCode from 'qrcode';
-import { AttendanceRecord, Candidate, Organization, VoteBallot, Voter } from '../types';
+import {
+  AttendanceRecord,
+  Candidate,
+  Organization,
+  TpsConfig,
+  VoteBallot,
+  Voter,
+} from '../types';
+import {
+  DEFAULT_TPS_LIST,
+  getTpsLabel,
+  NO_TPS_ID,
+  normalizeVoteTpsId,
+} from './tpsUtils';
 import {
   getCategoryLabel,
   getDisplayNipNik,
@@ -118,7 +131,8 @@ export interface AttendanceExportRow {
  */
 export function exportAttendanceToCsv(
   rows: AttendanceExportRow[],
-  filename: string
+  filename: string,
+  tpsList: TpsConfig[] = DEFAULT_TPS_LIST
 ): void {
   const sortedVoters = sortVotersList(rows.map((r) => r.voter));
   const rowMap = new Map(rows.map((r) => [r.voter.id, r]));
@@ -134,7 +148,10 @@ export function exportAttendanceToCsv(
     'Kelas/Jabatan',
     'Kelompok',
     'Kategori',
+    'TPS Arahan',
     'Status Hadir',
+    'TPS Meja',
+    'Keterangan TPS',
     'Jam Hadir',
     'Metode',
     'Status Memilih',
@@ -146,6 +163,18 @@ export function exportAttendanceToCsv(
         ? voter.classOrRole
         : voter.jabatanKelompok || inferJabatanKelompok(voter.category, voter.classOrRole);
 
+    const assignedLabel = voter.assignedTpsId
+      ? getTpsLabel(voter.assignedTpsId, tpsList)
+      : 'Belum diatur';
+    const actualTpsLabel = attendance
+      ? getTpsLabel(attendance.tpsId, tpsList)
+      : '—';
+    const diffLabel = attendance
+      ? attendance.isDifferentTps
+        ? 'Beda TPS'
+        : 'Sesuai'
+      : '—';
+
     return [
       escapeCsvCell(String(idx + 1)),
       escapeCsvCell(voter.category === 'siswa' ? '' : voter.nomorPemilih || ''),
@@ -153,8 +182,11 @@ export function exportAttendanceToCsv(
       escapeCsvCell(voter.name),
       escapeCsvCell(voter.classOrRole),
       escapeCsvCell(groupText),
-      escapeCsvCell(getCategoryLabel(voter.category)),
+      escapeCellSafe(getCategoryLabel(voter.category)),
+      escapeCsvCell(assignedLabel),
       escapeCsvCell(attendance ? 'Hadir' : 'Belum Hadir'),
+      escapeCsvCell(actualTpsLabel),
+      escapeCsvCell(diffLabel),
       escapeCsvCell(attendance ? formatTimeHHMM(attendance.checkedInAt) : '-'),
       escapeCsvCell(attendance ? (attendance.method === 'qr' ? 'QR Code' : 'Manual') : '-'),
       escapeCsvCell(voter.hasVoted ? 'Sudah Memilih' : 'Belum Memilih'),
@@ -167,11 +199,19 @@ export function exportAttendanceToCsv(
   downloadBlob(blob, filename);
 }
 
+function escapeCellSafe(val: string): string {
+  return escapeCsvCell(val);
+}
+
 /**
  * Mengekspor data Mail Merge CSV berisi Nomor Pemilih, NISN/NIP/NIK, Kode QR,
- * nama, kelas/jabatan, kategori, serta nama file QR PNG (NOMOR_Nama.png).
+ * nama, kelas/jabatan, kategori, TPS Arahan, serta nama file QR PNG (NOMOR_Nama.png).
  */
-export function exportMailMergeCsv(voters: Voter[], filename: string): void {
+export function exportMailMergeCsv(
+  voters: Voter[],
+  filename: string,
+  tpsList: TpsConfig[] = DEFAULT_TPS_LIST
+): void {
   const sorted = sortVotersList(voters);
   const header = [
     'Nomor Pemilih',
@@ -180,6 +220,7 @@ export function exportMailMergeCsv(voters: Voter[], filename: string): void {
     'Nama',
     'Kelas/Jabatan',
     'Kategori',
+    'TPS Arahan',
     'Nama File QR',
   ];
 
@@ -190,6 +231,7 @@ export function exportMailMergeCsv(voters: Voter[], filename: string): void {
     escapeCsvCell(v.name),
     escapeCsvCell(v.classOrRole),
     escapeCsvCell(getCategoryLabel(v.category)),
+    escapeCsvCell(v.assignedTpsId ? getTpsLabel(v.assignedTpsId, tpsList) : 'Belum diatur'),
     escapeCsvCell(buildQrFileNameForVoter(v)),
   ]);
 
@@ -244,6 +286,151 @@ export function exportElectionResultsCsv(
         escapeCsvCell(String(count)),
         escapeCsvCell(`${pct}%`),
         escapeCsvCell(String(totalVotes)),
+      ]);
+    });
+  });
+
+  const csvContent =
+    '\uFEFF' + [header.join(','), ...body.map((r) => r.join(','))].join('\n');
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  downloadBlob(blob, filename);
+}
+
+/**
+ * Mengekspor daftar pemilih yang belum memilih sesuai filter aktif ke file CSV (UTF-8 BOM)
+ * dengan kolom: Nomor Pemilih, NISN/NIP/NIK, Nama, Jabatan/Kelas, Kategori, Status OSIS, Pramuka, PMR.
+ */
+export function exportNotVotedCsv(
+  voters: Voter[],
+  filename: string,
+  tpsList: TpsConfig[] = DEFAULT_TPS_LIST
+): void {
+  const header = [
+    'Nomor Pemilih',
+    'NISN/NIP/NIK',
+    'Nama',
+    'Jabatan/Kelas',
+    'Kategori',
+    'TPS Arahan',
+    'Status OSIS',
+    'Status Pramuka',
+    'Status PMR',
+  ];
+
+  const body = voters.map((v) => {
+    const osisDone = v.hasVoted || Boolean(v.hasVotedOsis);
+    const pramukaDone = v.hasVoted || Boolean(v.hasVotedPramuka);
+    const pmrDone = v.hasVoted || Boolean(v.hasVotedPmr);
+    return [
+      escapeCsvCell(v.category === 'siswa' ? '' : v.nomorPemilih || ''),
+      escapeCsvCell(getDisplayNipNik(v) || '—'),
+      escapeCsvCell(v.name),
+      escapeCsvCell(v.classOrRole),
+      escapeCsvCell(getCategoryLabel(v.category)),
+      escapeCsvCell(v.assignedTpsId ? getTpsLabel(v.assignedTpsId, tpsList) : 'Belum diatur'),
+      escapeCsvCell(osisDone ? 'Sudah Memilih' : 'Belum Memilih'),
+      escapeCsvCell(pramukaDone ? 'Sudah Memilih' : 'Belum Memilih'),
+      escapeCsvCell(pmrDone ? 'Sudah Memilih' : 'Belum Memilih'),
+    ];
+  });
+
+  const csvContent =
+    '\uFEFF' + [header.join(','), ...body.map((r) => r.join(','))].join('\n');
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  downloadBlob(blob, filename);
+}
+
+/**
+ * Mengekspor rekap suara per TPS ke file CSV (UTF-8 BOM),
+ * menghormati batas minimum suara tampilan selama pemilihan dibuka.
+ */
+export function exportTpsRecapCsv(params: {
+  candidates: Candidate[];
+  votes: VoteBallot[];
+  tpsList: TpsConfig[];
+  isElectionOpen: boolean;
+  minVotesDisplay: number;
+  filename: string;
+}): void {
+  const { candidates, votes, tpsList, isElectionOpen, minVotesDisplay, filename } = params;
+
+  const hasLegacyNoTps = votes.some((v) => normalizeVoteTpsId(v.tpsId) === NO_TPS_ID);
+  const columns: Array<{ id: string; name: string }> = [
+    ...tpsList.map((t) => ({ id: t.id, name: t.name })),
+    ...(hasLegacyNoTps ? [{ id: NO_TPS_ID, name: NO_TPS_ID }] : []),
+  ];
+
+  const votesByTps = new Map<string, VoteBallot[]>();
+  columns.forEach((c) => votesByTps.set(c.id, []));
+  votes.forEach((v) => {
+    const key = normalizeVoteTpsId(v.tpsId);
+    const list = votesByTps.get(key) || [];
+    list.push(v);
+    votesByTps.set(key, list);
+  });
+
+  const hiddenByTps = new Map<string, boolean>();
+  columns.forEach((col) => {
+    const count = (votesByTps.get(col.id) || []).length;
+    const isHidden = isElectionOpen && minVotesDisplay > 0 && count < minVotesDisplay;
+    hiddenByTps.set(col.id, isHidden);
+  });
+
+  const header = [
+    'Organisasi',
+    'Nomor Urut',
+    'Nama Paslon',
+    ...columns.map((c) => `${c.name} (Suara)`),
+    ...columns.map((c) => `${c.name} (%)`),
+    'Total Suara',
+    'Total (%)',
+  ];
+
+  const orgOrder: Organization[] = ['OSIS', 'PRAMUKA', 'PMR'];
+  const totalAllVotes = votes.length;
+  const body: string[][] = [];
+
+  orgOrder.forEach((org) => {
+    const orgCands = candidates
+      .filter((c) => c.org === org)
+      .sort((a, b) => a.number - b.number);
+
+    orgCands.forEach((cand) => {
+      let totalCandVotes = 0;
+      const tpsCounts: string[] = [];
+      const tpsPcts: string[] = [];
+
+      columns.forEach((col) => {
+        const list = votesByTps.get(col.id) || [];
+        const candVotes = list.filter(
+          (v) =>
+            v.osisCandidateId === cand.id ||
+            v.pramukaCandidateId === cand.id ||
+            v.pmrCandidateId === cand.id
+        ).length;
+        totalCandVotes += candVotes;
+
+        if (hiddenByTps.get(col.id)) {
+          tpsCounts.push(escapeCsvCell(`< ${minVotesDisplay} (Tersembunyi)`));
+          tpsPcts.push(escapeCsvCell('Tersembunyi'));
+        } else {
+          const pct = list.length > 0 ? ((candVotes / list.length) * 100).toFixed(1) : '0.0';
+          tpsCounts.push(escapeCsvCell(String(candVotes)));
+          tpsPcts.push(escapeCsvCell(`${pct}%`));
+        }
+      });
+
+      const totalPct =
+        totalAllVotes > 0 ? ((totalCandVotes / totalAllVotes) * 100).toFixed(1) : '0.0';
+
+      body.push([
+        escapeCsvCell(org),
+        escapeCsvCell(String(cand.number)),
+        escapeCsvCell(`${cand.ketuaName} & ${cand.wakilName}`),
+        ...tpsCounts,
+        ...tpsPcts,
+        escapeCsvCell(String(totalCandVotes)),
+        escapeCsvCell(`${totalPct}%`),
       ]);
     });
   });
